@@ -1,0 +1,141 @@
+// Inline AST to `text::Run` conversion and interactive link binding.
+
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+///| Convert `MdInline` nodes into styled `text::Run` spans.
+///| Supports arbitrary nesting such as `***bold italic***`, `[`code`](url)`,
+///| `[**bold link**](url)`, and `~~**struck bold**~~`.
+pub fn inlines_to_runs(
+  xs : Array[MdInline],
+  theme : MdTheme,
+  base_weight : Int,
+  text_face : Option[Int],
+  code_face : Option[Int],
+) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  emit_inlines(xs, out, theme, base_weight >= 600, false, false, "", text_face, code_face)
+  if out.length() == 0 {
+    out.push(text::span("", bold=base_weight >= 600, face=text_face))
+  }
+  out
+}
+
+fn emit_inlines(
+  xs : Array[MdInline],
+  out : Array[text::Run],
+  theme : MdTheme,
+  bold : Bool,
+  italic : Bool,
+  strike : Bool,
+  link : String,
+  text_face : Option[Int],
+  code_face : Option[Int],
+) -> Unit {
+  let mut i = 0
+  while i < xs.length() {
+    match xs[i] {
+      MdInline::Text(s) =>
+      if s.length() > 0 {
+        let ink = if link.length() > 0 { theme.accent } else { 0L }
+        out.push(text::span(
+          s,
+          bold=bold,
+          italic=italic,
+          strike=strike,
+          link=link,
+          color=ink,
+          underline=link.length() > 0,
+          face=text_face,
+        ))
+      }
+      MdInline::Code(s) =>
+      if s.length() > 0 {
+        let ink = if link.length() > 0 { theme.accent } else { theme.inline_code_text }
+        out.push(text::span(
+          s,
+          bold=bold,
+          italic=italic,
+          code=true,
+          mono=true,
+          strike=strike,
+          link=link,
+          color=ink,
+          bg=theme.inline_code_bg,
+          face=code_face,
+        ))
+      }
+      MdInline::Emph(inner) =>
+      emit_inlines(inner, out, theme, bold, true, strike, link, text_face, code_face)
+      MdInline::Strong(inner) =>
+      emit_inlines(inner, out, theme, true, italic, strike, link, text_face, code_face)
+      MdInline::Strike(inner) =>
+      emit_inlines(inner, out, theme, bold, italic, true, link, text_face, code_face)
+      MdInline::Link(href, inner) =>
+      emit_inlines(inner, out, theme, bold, italic, strike, href, text_face, code_face)
+      MdInline::Image(src, alt) => {
+        let label = if alt.length() > 0 { alt } else { src }
+        out.push(text::span(
+          "[" + label + "]",
+          italic=true,
+          color=theme.muted,
+          link=src,
+          face=text_face,
+        ))
+      }
+      MdInline::HardBreak => out.push(text::span("\n", face=text_face))
+    }
+    i = i + 1
+  }
+}
+
+///| Build a `view::RunsLook` from `MdTheme` and `MdTypography`.
+pub fn md_runs_look(theme : MdTheme, typo : MdTypography) -> view::RunsLook {
+  let cs = if typo.code_scale > 0.0 { typo.code_scale } else { 0.9 }
+  view::RunsLook::{
+    link: theme.accent,
+    pressed: with_alpha(theme.accent, 0.14),
+    code_ink: theme.inline_code_text,
+    code_ground: theme.inline_code_bg,
+    code_scale: cs,
+    words: true,
+    cjk: Option::None,
+    code_cjk: Option::None,
+  }
+}
+
+///| Attach clickable link hit-testing to a `words` view lazily once its runs contain any link.
+pub fn bind_words_links(
+  words : view::View,
+  runs : () -> Array[text::Run],
+  on_link : (String) -> Unit,
+) -> Unit {
+  let has_any_link = fn() -> Bool {
+    let rs = runs()
+    let mut i = 0
+    while i < rs.length() {
+      if rs[i].link.length() > 0 {
+        return true
+      }
+      i = i + 1
+    }
+    false
+  }
+  let bound = signals::ref_new(false)
+  let attach = fn() {
+    if bound.v {
+      return
+    }
+    bound.v = true
+    let _ = ui::runs_links(words, runs, on_link)
+  }
+  if signals::untracked(has_any_link) {
+    attach()
+  } else {
+    let has_links = signals::computed(fn(_) { has_any_link() })
+    let _ = words.as_ground().cursor(view::Live::Is(Some(view::Cursor::Arrow)))
+    words.reacts(fn() { has_links.get() }, fn(on) { if on { attach() } }, at_start=false)
+  }
+}

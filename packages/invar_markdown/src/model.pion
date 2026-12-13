@@ -1,0 +1,402 @@
+// Core Markdown rendering model (AST decoupled from parser details).
+
+///| Column alignment for GFM tables.
+#derive(Eq)
+pub enum MdAlign {
+  Plain
+  Left
+  Center
+  Right
+}
+
+///| Inline Markdown node.
+pub enum MdInline {
+  Text(String)
+  Code(String)
+  Emph(Array[MdInline])
+  Strong(Array[MdInline])
+  Strike(Array[MdInline])
+  Link(String, Array[MdInline])
+  Image(String, String)
+  HardBreak
+}
+
+fn inlines_eq(a : Array[MdInline], b : Array[MdInline]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if !(a[i] == b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+impl Eq for MdInline {
+  fn equal(self : MdInline, other : MdInline) -> Bool {
+    match (self, other) {
+      (MdInline::Text(a), MdInline::Text(b)) => a == b
+      (MdInline::Code(a), MdInline::Code(b)) => a == b
+      (MdInline::Emph(a), MdInline::Emph(b)) => inlines_eq(a, b)
+      (MdInline::Strong(a), MdInline::Strong(b)) => inlines_eq(a, b)
+      (MdInline::Strike(a), MdInline::Strike(b)) => inlines_eq(a, b)
+      (MdInline::Link(au, al), MdInline::Link(bu, bl)) => au == bu && inlines_eq(al, bl)
+      (MdInline::Image(asrc, aalt), MdInline::Image(bsrc, balt)) => asrc == bsrc && aalt == balt
+      (MdInline::HardBreak, MdInline::HardBreak) => true
+      _ => false
+    }
+  }
+}
+
+///| Single item inside a list, with optional GFM task-list checkbox state.
+pub struct MdItem {
+  pub task : Option[Bool]
+  pub blocks : Array[MdBlock]
+}
+
+impl Eq for MdItem {
+  fn equal(self : MdItem, other : MdItem) -> Bool {
+    let task_ok = match (self.task, other.task) {
+      (Some(a), Some(b)) => a == b
+      (Option::None, Option::None) => true
+      _ => false
+    }
+    task_ok && blocks_eq(self.blocks, other.blocks)
+  }
+}
+
+///| Ordered or unordered list with tight/loose and task-list metadata.
+pub struct MdList {
+  pub ordered : Bool
+  pub start : Int
+  pub tight : Bool
+  pub has_task : Bool
+  pub items : Array[MdItem]
+}
+
+impl Eq for MdList {
+  fn equal(self : MdList, other : MdList) -> Bool {
+    if self.ordered != other.ordered ||
+    self.start != other.start ||
+    self.tight != other.tight ||
+    self.has_task != other.has_task ||
+    self.items.length() != other.items.length() {
+      return false
+    }
+    let mut i = 0
+    while i < self.items.length() {
+      if !(self.items[i] == other.items[i]) {
+        return false
+      }
+      i = i + 1
+    }
+    true
+  }
+}
+
+///| GFM table with column alignments, header cells, and body rows.
+pub struct MdTable {
+  pub align : Array[MdAlign]
+  pub headers : Array[Array[MdInline]]
+  pub rows : Array[Array[Array[MdInline]]]
+}
+
+fn cells_eq(a : Array[Array[MdInline]], b : Array[Array[MdInline]]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if !inlines_eq(a[i], b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+impl Eq for MdTable {
+  fn equal(self : MdTable, other : MdTable) -> Bool {
+    if self.align.length() != other.align.length() || self.rows.length() != other.rows.length() {
+      return false
+    }
+    let mut i = 0
+    while i < self.align.length() {
+      if !(self.align[i] == other.align[i]) {
+        return false
+      }
+      i = i + 1
+    }
+    if !cells_eq(self.headers, other.headers) {
+      return false
+    }
+    let mut r = 0
+    while r < self.rows.length() {
+      if !cells_eq(self.rows[r], other.rows[r]) {
+        return false
+      }
+      r = r + 1
+    }
+    true
+  }
+}
+
+///| Block-level Markdown node.
+///| For `CodeBlock(lang, code, incomplete)`, `incomplete` is `true` when the
+///| source ends with an unclosed fenced code block (useful during streaming).
+pub enum MdBlock {
+  Paragraph(Array[MdInline])
+  Heading(Int, Array[MdInline])
+  Quote(Array[MdBlock])
+  List(MdList)
+  CodeBlock(String, String, Bool)
+  Table(MdTable)
+  Rule
+}
+
+pub fn blocks_eq(a : Array[MdBlock], b : Array[MdBlock]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if !(a[i] == b[i]) {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+impl Eq for MdBlock {
+  fn equal(self : MdBlock, other : MdBlock) -> Bool {
+    match (self, other) {
+      (MdBlock::Paragraph(a), MdBlock::Paragraph(b)) => inlines_eq(a, b)
+      (MdBlock::Heading(al, a), MdBlock::Heading(bl, b)) => al == bl && inlines_eq(a, b)
+      (MdBlock::Quote(a), MdBlock::Quote(b)) => blocks_eq(a, b)
+      (MdBlock::List(a), MdBlock::List(b)) => a == b
+      (MdBlock::CodeBlock(al, ac, ai), MdBlock::CodeBlock(bl, bc, bi)) =>
+      al == bl && ac == bc && ai == bi
+      (MdBlock::Table(a), MdBlock::Table(b)) => a == b
+      (MdBlock::Rule, MdBlock::Rule) => true
+      _ => false
+    }
+  }
+}
+
+///| Parsed Markdown document ready for rendering.
+pub struct MdDoc {
+  pub blocks : Array[MdBlock]
+}
+
+impl Eq for MdDoc {
+  fn equal(self : MdDoc, other : MdDoc) -> Bool {
+    blocks_eq(self.blocks, other.blocks)
+  }
+}
+
+///| Construct an empty document.
+pub fn MdDoc::empty() -> MdDoc {
+  MdDoc::{ blocks: [] }
+}
+
+///| Extract plain text from an array of inline nodes.
+pub fn md_plain(xs : Array[MdInline]) -> String {
+  let sb = StringBuilder::new()
+  write_plain_inlines(sb, xs)
+  sb.to_string()
+}
+
+fn write_plain_inlines(sb : StringBuilder, xs : Array[MdInline]) -> Unit {
+  let mut i = 0
+  while i < xs.length() {
+    match xs[i] {
+      MdInline::Text(s) => sb.write_string(s)
+      MdInline::Code(s) => sb.write_string(s)
+      MdInline::Emph(inner) | MdInline::Strong(inner) | MdInline::Strike(inner) =>
+      write_plain_inlines(sb, inner)
+      MdInline::Link(_, inner) => write_plain_inlines(sb, inner)
+      MdInline::Image(_, alt) => sb.write_string(alt)
+      MdInline::HardBreak => sb.write_string("\n")
+    }
+    i = i + 1
+  }
+}
+
+fn write_md_inlines(sb : StringBuilder, xs : Array[MdInline]) -> Unit {
+  let mut i = 0
+  while i < xs.length() {
+    match xs[i] {
+      MdInline::Text(s) => write_escaped_table_cell(sb, s)
+      MdInline::Code(s) => {
+        sb.write_string("`")
+        write_escaped_table_cell(sb, s)
+        sb.write_string("`")
+      }
+      MdInline::Emph(inner) => {
+        sb.write_string("*")
+        write_md_inlines(sb, inner)
+        sb.write_string("*")
+      }
+      MdInline::Strong(inner) => {
+        sb.write_string("**")
+        write_md_inlines(sb, inner)
+        sb.write_string("**")
+      }
+      MdInline::Strike(inner) => {
+        sb.write_string("~~")
+        write_md_inlines(sb, inner)
+        sb.write_string("~~")
+      }
+      MdInline::Link(href, inner) => {
+        sb.write_string("[")
+        write_md_inlines(sb, inner)
+        sb.write_string("](")
+        sb.write_string(href)
+        sb.write_string(")")
+      }
+      MdInline::Image(src, alt) => {
+        sb.write_string("![")
+        write_escaped_table_cell(sb, alt)
+        sb.write_string("](")
+        sb.write_string(src)
+        sb.write_string(")")
+      }
+      MdInline::HardBreak => sb.write_string("<br>")
+    }
+    i = i + 1
+  }
+}
+
+fn write_escaped_table_cell(sb : StringBuilder, s : String) -> Unit {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b = s[i]
+    if b == 124 {
+      // '|'
+      sb.write_string("\\|")
+    } else if b == 10 {
+      sb.write_string(" ")
+    } else if b == 13 {
+      ()
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+    i = i + 1
+  }
+}
+
+///| Serialize an `MdTable` to GFM Markdown table syntax for copying.
+pub fn table_to_markdown(t : MdTable) -> String {
+  let cols = t.headers.length()
+  if cols == 0 {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  // Header row
+  sb.write_string("|")
+  let mut c = 0
+  while c < cols {
+    sb.write_string(" ")
+    write_md_inlines(sb, t.headers[c])
+    sb.write_string(" |")
+    c = c + 1
+  }
+  sb.write_string("\n|")
+  // Alignment separator row
+  c = 0
+  while c < cols {
+    let a = if c < t.align.length() { t.align[c] } else { MdAlign::Plain }
+    match a {
+      MdAlign::Left => sb.write_string(" :--- |")
+      MdAlign::Center => sb.write_string(" :---: |")
+      MdAlign::Right => sb.write_string(" ---: |")
+      MdAlign::Plain => sb.write_string(" --- |")
+    }
+    c = c + 1
+  }
+  // Body rows
+  let mut r = 0
+  while r < t.rows.length() {
+    let row = t.rows[r]
+    sb.write_string("\n|")
+    c = 0
+    while c < cols {
+      sb.write_string(" ")
+      if c < row.length() {
+        write_md_inlines(sb, row[c])
+      }
+      sb.write_string(" |")
+      c = c + 1
+    }
+    r = r + 1
+  }
+  sb.to_string()
+}
+
+fn write_csv_cell(sb : StringBuilder, s : String) -> Unit {
+  let n = s.length()
+  let mut needs_quote = false
+  let mut i = 0
+  while i < n {
+    let b = s[i]
+    if b == 44 || b == 34 || b == 10 || b == 13 {
+      needs_quote = true
+      break
+    }
+    i = i + 1
+  }
+  if !needs_quote {
+    sb.write_string(s)
+    return
+  }
+  sb.write_string("\"")
+  i = 0
+  while i < n {
+    let b = s[i]
+    if b == 34 {
+      sb.write_string("\"\"")
+    } else {
+      sb.write_byte(b.to_byte())
+    }
+    i = i + 1
+  }
+  sb.write_string("\"")
+}
+
+///| Serialize an `MdTable` to RFC 4180 CSV for copying.
+pub fn table_to_csv(t : MdTable) -> String {
+  let cols = t.headers.length()
+  if cols == 0 {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  let mut c = 0
+  while c < cols {
+    if c > 0 {
+      sb.write_string(",")
+    }
+    write_csv_cell(sb, md_plain(t.headers[c]))
+    c = c + 1
+  }
+  let mut r = 0
+  while r < t.rows.length() {
+    let row = t.rows[r]
+    sb.write_string("\n")
+    c = 0
+    while c < cols {
+      if c > 0 {
+        sb.write_string(",")
+      }
+      let cell_text = if c < row.length() { md_plain(row[c]) } else { "" }
+      write_csv_cell(sb, cell_text)
+      c = c + 1
+    }
+    r = r + 1
+  }
+  sb.to_string()
+}

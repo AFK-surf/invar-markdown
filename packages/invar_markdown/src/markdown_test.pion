@@ -1,0 +1,580 @@
+// Comprehensive unit and `ui::Tester` tests for `invar_markdown`.
+// All assertions use explicit `require(cond, msg)` so release builds enforce every check.
+
+import "signals"
+import "ui"
+import "view"
+
+fn require(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn require_approx(actual : Double, expected : Double, eps : Double, msg : String) -> Unit {
+  let diff = if actual > expected { actual - expected } else { expected - actual }
+  if diff > eps {
+    panic(msg + " (actual=" + actual.to_string() + ", expected=" + expected.to_string() + ")")
+  }
+}
+
+test "parse all blocks and nested inlines" {
+  let src =
+  "# Title One\n\n" +
+  "## Title Two\n\n" +
+  "Paragraph with **bold**, *italic*, ***both***, ~~strike~~, `code`, [`code-link`](https://example.com/c), and [**bold-link**](https://example.com/b).\n\n" +
+  "> Quoted text\n>\n> > Nested quote\n\n" +
+  "- bullet one\n  - nested bullet\n    - deep bullet\n\n" +
+  "3. third item\n4. fourth item\n\n" +
+  "- [x] done task\n- [ ] open task\n\n" +
+  "```pion\nlet x = 42\n```\n\n" +
+  "---\n\n" +
+  "| Left | Center | Right |\n" +
+  "| :--- | :---: | ---: |\n" +
+  "| a | `b` | **c** |\n"
+
+  let doc = parse_markdown(src)
+  require(doc.blocks.length() == 10, "expected 10 top-level blocks, got " + doc.blocks.length().to_string())
+
+  match doc.blocks[0] {
+    MdBlock::Heading(1, xs) => require(md_plain(xs) == "Title One", "H1 text mismatch")
+    _ => panic("block 0 should be H1")
+  }
+  match doc.blocks[1] {
+    MdBlock::Heading(2, xs) => require(md_plain(xs) == "Title Two", "H2 text mismatch")
+    _ => panic("block 1 should be H2")
+  }
+  match doc.blocks[2] {
+    MdBlock::Paragraph(xs) => {
+      let runs = inlines_to_runs(xs, MdTheme::light(), 400, Option::None, Option::None)
+      let mut saw_bold_italic = false
+      let mut saw_strike = false
+      let mut saw_code_link = false
+      let mut saw_bold_link = false
+      let mut i = 0
+      while i < runs.length() {
+        let r = runs[i]
+        if r.text == "both" && r.weight >= 600 && r.italic {
+          saw_bold_italic = true
+        }
+        if r.text == "strike" && r.strike {
+          saw_strike = true
+        }
+        if r.text == "code-link" && r.code && r.link == "https://example.com/c" {
+          saw_code_link = true
+        }
+        if r.text == "bold-link" && r.weight >= 600 && r.link == "https://example.com/b" {
+          saw_bold_link = true
+        }
+        i = i + 1
+      }
+      require(saw_bold_italic, "missing nested bold+italic run")
+      require(saw_strike, "missing strikethrough run")
+      require(saw_code_link, "missing inline code inside link")
+      require(saw_bold_link, "missing bold inside link")
+    }
+    _ => panic("block 2 should be Paragraph")
+  }
+  match doc.blocks[3] {
+    MdBlock::Quote(inner) => {
+      require(inner.length() == 2, "quote should have paragraph + nested quote")
+      match inner[1] {
+        MdBlock::Quote(_) => ()
+        _ => panic("second child of quote should be nested quote")
+      }
+    }
+    _ => panic("block 3 should be Quote")
+  }
+  match doc.blocks[4] {
+    MdBlock::List(l) => {
+      require(!l.ordered, "unordered list expected")
+      require(l.items.length() == 1, "expected 1 top bullet item")
+      require(l.items[0].blocks.length() == 2, "expected paragraph + nested sublist")
+    }
+    _ => panic("block 4 should be unordered List")
+  }
+  match doc.blocks[5] {
+    MdBlock::List(l) => {
+      require(l.ordered && l.start == 3, "ordered list should start at 3")
+      require(l.items.length() == 2, "expected 2 ordered items")
+    }
+    _ => panic("block 5 should be ordered List")
+  }
+  match doc.blocks[6] {
+    MdBlock::List(l) => {
+      require(l.has_task, "task list flag should be true")
+      require(l.items.length() == 2, "expected 2 task items")
+      require(l.items[0].task == Some(true), "first task should be checked")
+      require(l.items[1].task == Some(false), "second task should be unchecked")
+    }
+    _ => panic("block 6 should be task List")
+  }
+  match doc.blocks[7] {
+    MdBlock::CodeBlock(lang, code, inc) => {
+      require(lang == "pion", "code lang should be pion")
+      require(code == "let x = 42", "code content mismatch")
+      require(!inc, "closed fence should have incomplete=false")
+    }
+    _ => panic("block 7 should be CodeBlock")
+  }
+  match doc.blocks[8] {
+    MdBlock::Rule => ()
+    _ => panic("block 8 should be Rule")
+  }
+  match doc.blocks[9] {
+    MdBlock::Table(tb) => {
+      require(tb.align.length() == 3, "table should have 3 alignments")
+      require(tb.align[0] == MdAlign::Left, "col 0 should be Left")
+      require(tb.align[1] == MdAlign::Center, "col 1 should be Center")
+      require(tb.align[2] == MdAlign::Right, "col 2 should be Right")
+      require(tb.headers.length() == 3, "expected 3 headers")
+      require(tb.rows.length() == 1, "expected 1 body row")
+    }
+    _ => panic("block 9 should be Table")
+  }
+}
+
+test "streaming unclosed fenced code block marks incomplete and preserves content" {
+  let open_src = "Intro\n\n```rust\nfn main() {\n    println!(\"hi\")"
+  let open_doc = parse_markdown(open_src)
+  require(open_doc.blocks.length() == 2, "expected paragraph + code block")
+  match open_doc.blocks[1] {
+    MdBlock::CodeBlock(lang, code, inc) => {
+      require(lang == "rust", "expected rust lang")
+      require(inc, "unclosed fence must set incomplete=true")
+      require(code.contains("println!"), "unclosed fence must preserve code body")
+    }
+    _ => panic("expected CodeBlock for unclosed fence")
+  }
+
+  let closed_src = open_src + "\n}\n```"
+  let closed_doc = parse_markdown(closed_src)
+  match closed_doc.blocks[1] {
+    MdBlock::CodeBlock(lang, code, inc) => {
+      require(lang == "rust", "expected rust lang")
+      require(!inc, "closed fence must set incomplete=false")
+      require(code.contains("println!"), "closed fence must preserve code body")
+    }
+    _ => panic("expected CodeBlock for closed fence")
+  }
+}
+
+test "margin collapsing matches CSS rules for chat and document modes" {
+  let no_custom = fn(_ : String) { false }
+  let custom_mermaid = fn(l : String) { l == "mermaid" }
+  let p = MdBlock::Paragraph([MdInline::Text("hello")])
+  let h1 = MdBlock::Heading(1, [MdInline::Text("H1")])
+  let h2 = MdBlock::Heading(2, [MdInline::Text("H2")])
+  let code = MdBlock::CodeBlock("pion", "let a = 1", false)
+  let mermaid = MdBlock::CodeBlock("mermaid", "graph TD", false)
+  let rule = MdBlock::Rule
+
+  // Paragraph -> Paragraph: max(8.0, 0.0) == 8.0
+  require_approx(md_collapsed_gap(p, p, 14.0, false, false, no_custom), 8.0, 0.01, "p->p gap")
+  // Tight paragraph -> paragraph: 0.0
+  require_approx(md_collapsed_gap(p, p, 14.0, false, true, no_custom), 0.0, 0.01, "tight p->p gap")
+  // Chat heading margins: (14.0, 6.0)
+  require_approx(md_collapsed_gap(p, h1, 14.0, false, false, no_custom), 14.0, 0.01, "p->chat h1 gap")
+  require_approx(md_collapsed_gap(h1, p, 14.0, false, false, no_custom), 6.0, 0.01, "chat h1->p gap")
+  // Document H1 margins: (14*1.5=21.0, 10.5); H2: (14*1.3=18.2, 9.1)
+  require_approx(md_collapsed_gap(p, h1, 14.0, true, false, no_custom), 21.0, 0.01, "p->doc h1 gap")
+  require_approx(md_collapsed_gap(h1, h2, 14.0, true, false, no_custom), 18.2, 0.01, "doc h1->doc h2 gap")
+  // Rule margins: (s/2, s/2) = (7.0, 7.0); Paragraph->Rule: max(8.0, 7.0) = 8.0
+  require_approx(md_collapsed_gap(p, rule, 14.0, false, false, no_custom), 8.0, 0.01, "p->rule gap")
+  // Code block vs custom renderer code block bottom margin
+  require_approx(md_block_margins(code, 14.0, false, false, no_custom).1, 8.0, 0.01, "code bottom")
+  require_approx(md_block_margins(mermaid, 14.0, false, false, custom_mermaid).1, 4.0, 0.01, "custom code bottom")
+}
+
+test "table width distribution and markdown/csv serialization" {
+  // Natural fit when sum_max <= avail
+  let (ws1, tot1) = compute_table_widths([[(30.0, 60.0), (30.0, 80.0)]], 400.0, false)
+  require(ws1.length() == 2, "expected 2 columns")
+  require(tot1 <= 400.0, "natural table should stay within avail")
+
+  // Proportional distribution when sum_min < avail < sum_max
+  let (ws2, tot2) = compute_table_widths([[(40.0, 260.0), (40.0, 260.0)]], 460.0, false)
+  require(ws2.length() == 2, "expected 2 columns")
+  require_approx(tot2, 460.0, 0.01, "distributed columns must sum to avail")
+
+  // Wide table exceeds avail when fit=false so horizontal scroll engages
+  let (_, tot3) = compute_table_widths([[(160.0, 300.0), (160.0, 300.0), (160.0, 300.0)]], 300.0, false)
+  require(tot3 > 300.0, "wide table should exceed avail for horizontal scroll")
+
+  let tb = MdTable::{
+    align: [MdAlign::Left, MdAlign::Center, MdAlign::Right],
+    headers: [
+      [MdInline::Text("Name")],
+      [MdInline::Text("Status")],
+      [MdInline::Text("Latency")],
+    ],
+    rows: [
+      [
+        [MdInline::Text("API, v1")],
+        [MdInline::Code("ok")],
+        [MdInline::Strong([MdInline::Text("12ms")])],
+      ],
+    ],
+  }
+  let md = table_to_markdown(tb)
+  require(md.contains("| :--- | :---: | ---: |"), "markdown table alignments missing: " + md)
+  require(md.contains("| API, v1 | `ok` | **12ms** |"), "markdown table row mismatch: " + md)
+
+  let csv = table_to_csv(tb)
+  require(csv == "Name,Status,Latency\n\"API, v1\",ok,12ms", "csv serialization mismatch: " + csv)
+}
+
+test "syntax highlighting handles known and unknown languages" {
+  let th = MdTheme::light()
+  let pion_runs = highlight_code_runs("pion", "fn add(a : Int) -> Int { a + 1 }", th, Option::None)
+  require(pion_runs.length() > 1, "known language should emit multiple highlighted runs")
+
+  let unknown_runs = highlight_code_runs("unknown_xyz_lang", "plain text here", th, Option::None)
+  require(unknown_runs.length() == 1, "unknown language should fall back to 1 plain mono run")
+  require(unknown_runs[0].mono && unknown_runs[0].text == "plain text here", "fallback run mismatch")
+}
+
+test "ui::Tester renders full markdown, triggers on_link, on_copy, code_renderer, theme switch, and streaming" {
+  let src = signals::signal(
+    "# Overview\n\n" +
+    "Visit [Example](https://example.com/docs) for **details**.\n\n" +
+    "```pion\nlet answer = 42\n```\n\n" +
+    "```diagram\nA -> B\n```\n\n" +
+    "| Feature | Support | Score |\n" +
+    "| :--- | :---: | ---: |\n" +
+    "| Tables | `GFM` | **100%** |\n",
+  )
+  let theme = signals::signal(MdTheme::light())
+  let clicked_links : Array[String] = []
+  let copied_items : Array[String] = []
+  let custom_rendered : Array[String] = []
+
+  let t = ui::Tester::tree(
+    w=540.0,
+    h=760.0,
+    fn(root) {
+      let _ = root.padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+      let _ = MarkdownView(
+        root,
+        text_by=fn() { src.get() },
+        theme_by=fn() { theme.get() },
+        copy_buttons=true,
+        on_link=fn(href) { clicked_links.push(href) },
+        on_copy=fn(payload) { copied_items.push(payload) },
+        code_renderer=fn(lang) {
+          if lang == "diagram" {
+            Some(fn(slot, code_by) {
+              let _ = slot.box(fn(b) {
+                let _ = b.words(
+                  view::Live::By(fn() {
+                    let c = code_by()
+                    custom_rendered.push(c)
+                    "CUSTOM:" + c
+                  }),
+                  look=view::WordsLook::of(13.0, line=18.0),
+                )
+              })
+            })
+          } else {
+            Option::None
+          }
+        },
+      )
+    },
+  )
+  t.frame()
+
+  // Verify layout sanity: heading, paragraph, custom code block, and table header are placed in order without overlap.
+  let h1_rect = t.rect_of("Overview")
+  let link_rect = t.rect_of("Example")
+  let custom_rect = t.rect_of("CUSTOM:A -> B")
+  let tbl_rect = t.rect_of("Feature")
+  require(h1_rect is Some(_), "H1 Overview should be rendered")
+  require(link_rect is Some(_), "Link Example should be rendered")
+  require(custom_rect is Some(_), "Custom code_renderer block should be rendered")
+  require(tbl_rect is Some(_), "Table header Feature should be rendered")
+
+  match (h1_rect, link_rect, custom_rect, tbl_rect) {
+    (Some(r1), Some(r2), Some(r3), Some(r4)) => {
+      require(r1.2 > 0.0 && r1.3 > 0.0, "H1 must have non-zero size")
+      require(r2.1 >= r1.1 + r1.3 - 0.5, "Paragraph must be below H1 without overlap")
+      require(r3.1 >= r2.1 + r2.3 - 0.5, "Custom code block must be below paragraph")
+      require(r4.1 >= r3.1 + r3.3 - 0.5, "Table must be below custom code block")
+    }
+    _ => panic("missing expected layout rects")
+  }
+  require(custom_rendered.length() > 0, "code_renderer should have been invoked")
+
+  // Trigger link click
+  t.tap_run("Example")
+  t.frame()
+  require(clicked_links.length() == 1, "expected 1 link click, got " + clicked_links.length().to_string())
+  require(clicked_links[0] == "https://example.com/docs", "link href mismatch: " + clicked_links[0])
+
+  // Trigger code block Copy button
+  t.click(view::Role::Button, label="Copy")
+  t.frame()
+  require(copied_items.length() == 1, "expected 1 copy event after code Copy")
+  require(copied_items[0] == "let answer = 42", "copied code mismatch: " + copied_items[0])
+
+  // Trigger table Copy button
+  t.click(view::Role::Button, label="Copy table")
+  t.frame()
+  require(copied_items.length() == 2, "expected 2 copy events after table Copy")
+  require(copied_items[1].contains("| Feature | Support | Score |"), "copied table markdown mismatch")
+
+  // Switch theme Light -> Dark and re-frame cleanly
+  theme.set(MdTheme::dark())
+  t.frame(ms=16.0)
+  require(t.rect_of("Overview") is Some(_), "content must remain visible after dark theme switch")
+
+  // Stream incremental updates (unclosed fence -> closed fence -> appended list) without crash
+  src.set("# Stream\n\n```pion\nlet a = 1")
+  t.frame(ms=16.0)
+  require(t.rect_of("pion ...") is Some(_), "unclosed fence header should show streaming indicator")
+
+  src.set("# Stream\n\n```pion\nlet a = 1\n```\n\n- [x] finished\n")
+  t.frame(ms=16.0)
+  require(t.rect_of("finished") is Some(_), "appended task item should render after streaming update")
+}
+
+test "ui::Tester covers fit_tables, document mode, code wrap toggle, and markdown_doc_view" {
+  let doc = parse_markdown(
+    "# Doc Title\n\n" +
+    "```pion\nlet long_line = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n```\n\n" +
+    "| Column Alpha | Column Beta | Column Gamma | Column Delta |\n" +
+    "| :--- | :---: | ---: | :--- |\n" +
+    "| value one | value two | value three | value four |\n",
+  )
+  let t = ui::Tester::tree(
+    w=360.0,
+    h=640.0,
+    fn(root) {
+      let _ = root.padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+      let _ = markdown_doc_view(
+        root,
+        fn() { doc },
+        document=true,
+        fit_tables=true,
+        copy_buttons=true,
+      )
+    },
+  )
+  t.frame()
+  require(t.rect_of("Doc Title") is Some(_), "Doc Title should render in document mode")
+  require(t.rect_of("Column Alpha") is Some(_), "fit_tables table should render")
+
+  // Toggle code block wrap mode
+  t.click(view::Role::Button, label="Wrap")
+  t.frame(ms=16.0)
+  require(t.rect_of("Wrapped") is Some(_), "Wrap button should switch to Wrapped state")
+}
+
+test "table toolbar sits above header and 3 columns distribute evenly within container" {
+  // Unit check for proportional surplus width distribution.
+  let (dist_ws, dist_tot) = distribute_table_widths([100.0, 100.0, 100.0], 300.0, 540.0)
+  require(dist_ws.length() == 3, "expected 3 distributed columns")
+  require_approx(dist_tot, 540.0, 0.01, "distributed total must equal avail")
+  require_approx(dist_ws[0], 180.0, 0.01, "col 0 should receive proportional share")
+  require_approx(dist_ws[1], 180.0, 0.01, "col 1 should receive proportional share")
+  require_approx(dist_ws[2], 180.0, 0.01, "col 2 should receive proportional share")
+
+  let root_w = 560.0
+  let doc = parse_markdown(
+    "| Feature | Alignment | Metric |\n" +
+    "| :--- | :---: | ---: |\n" +
+    "| Inline Code | `centered` | **100%** |\n" +
+    "| Theme Tokens | `semantic` | **Light/Dark** |\n",
+  )
+  let t = ui::Tester::tree(
+    w=root_w,
+    h=480.0,
+    fn(root) {
+      let _ = root.padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
+      let _ = markdown_doc_view(root, fn() { doc }, copy_buttons=true)
+    },
+  )
+  t.frame()
+
+  let copy_r = t.rect_of("Copy")
+  let h0 = t.rect_of("Feature")
+  let h1 = t.rect_of("Alignment")
+  let h2 = t.rect_of("Metric")
+  let c0 = t.rect_of("Theme Tokens")
+  let c1 = t.rect_of("semantic")
+  let c2 = t.rect_of("Light/Dark")
+
+  require(copy_r is Some(_), "table Copy button must render")
+  require(h0 is Some(_) && h1 is Some(_) && h2 is Some(_), "all 3 table headers must render")
+  require(c0 is Some(_) && c1 is Some(_) && c2 is Some(_), "all 3 body cells must render")
+
+  match (copy_r, h0, h1, h2, c0, c1, c2) {
+    (Some(cr), Some(r0), Some(r1), Some(r2), Some(b0), Some(b1), Some(b2)) => {
+      // 1. Copy toolbar must sit above the header row, not to its left.
+      require(
+        cr.1 + cr.3 <= r0.1 + 0.5,
+        "table Copy toolbar must sit above header row (copy bottom=" +
+        (cr.1 + cr.3).to_string() +
+        ", header y=" +
+        r0.1.to_string() +
+        ")",
+      )
+      // 2. Every header and right-aligned last-column cell must fit strictly inside root width.
+      require(r0.0 + r0.2 <= root_w, "col 0 header clipped past root width")
+      require(r1.0 + r1.2 <= root_w, "col 1 header clipped past root width")
+      require(r2.0 + r2.2 <= root_w, "col 2 header clipped past root width")
+      require(b2.0 + b2.2 <= root_w, "col 2 right-aligned cell clipped past root width")
+      // 3. Strictly increasing horizontal column order.
+      require(r0.0 < r1.0 && r1.0 < r2.0, "header columns must be ordered left to right")
+      require(b0.0 < b1.0 && b1.0 < b2.0, "body columns must be ordered left to right")
+      // 4. Right-aligned last column sits near the right edge of the card (root_w - 20pt padding).
+      require(
+        b2.0 + b2.2 >= root_w - 60.0,
+        "right-aligned last column should sit near right edge (right=" +
+        (b2.0 + b2.2).to_string() +
+        ")",
+      )
+      // 5. Table header fill and 1pt row dividers match the card/toolbar full width (0pt right gap).
+      let expected_card_w = root_w - 40.0
+      let th = MdTheme::light()
+      let rects = t.drawn_rects()
+      let mut head_bg_count = 0
+      let mut rule_count = 0
+      let mut i = 0
+      while i < rects.length() {
+        let rc = rects[i]
+        if rc.4 == th.table_head_bg {
+          head_bg_count = head_bg_count + 1
+          require_approx(
+            rc.2,
+            expected_card_w,
+            0.01,
+            "table toolbar/header fill width must match full card width without right gap",
+          )
+        }
+        if rc.4 == th.table_border && rc.3 > 0.5 && rc.3 < 1.5 && rc.2 > 100.0 {
+          rule_count = rule_count + 1
+          require_approx(
+            rc.2,
+            expected_card_w,
+            0.01,
+            "table 1pt horizontal divider width must match full card width without right gap",
+          )
+        }
+        i = i + 1
+      }
+      require(head_bg_count >= 2, "expected toolbar and header row background rects")
+      require(rule_count >= 2, "expected toolbar separator and row divider rects")
+    }
+    _ => panic("missing table layout rects")
+  }
+}
+
+test "code and table card copy buttons have concentric 5pt top and right insets" {
+  let th = MdTheme::light()
+  let root_w = 520.0
+  let pad = 20.0
+  let expected_card_w = root_w - pad * 2.0
+
+  // 1. Code block card
+  let code_doc = parse_markdown("```pion\nlet x = 1\n```\n")
+  let t_code = ui::Tester::tree(
+    w=root_w,
+    h=320.0,
+    fn(root) {
+      let _ = root.padding(view::Live::Is((pad, pad, pad, pad)))
+      let _ = markdown_doc_view(root, fn() { code_doc }, theme_by=fn() { th }, copy_buttons=true)
+    },
+  )
+  t_code.frame()
+
+  let code_copy_text = t_code.rect_of("Copy")
+  require(code_copy_text is Some(_), "code card Copy text must render")
+  let code_rects = t_code.drawn_rects()
+  let mut code_card : Option[(Double, Double, Double, Double)] = Option::None
+  let mut code_btn : Option[(Double, Double, Double, Double)] = Option::None
+  match code_copy_text {
+    Some(ct) => {
+      let mut i = 0
+      while i < code_rects.length() {
+        let rc = code_rects[i]
+        if rc.4 == th.code_header_bg && rc.2 >= expected_card_w - 0.5 {
+          code_card = Some((rc.0, rc.1, rc.2, rc.3))
+        }
+        if rc.4 == th.code_bg &&
+        rc.2 < 120.0 &&
+        rc.0 <= ct.0 &&
+        rc.0 + rc.2 >= ct.0 + ct.2 &&
+        rc.1 <= ct.1 &&
+        rc.1 + rc.3 >= ct.1 + ct.3 {
+          code_btn = Some((rc.0, rc.1, rc.2, rc.3))
+        }
+        i = i + 1
+      }
+    }
+    Option::None => ()
+  }
+  match (code_card, code_btn) {
+    (Some(card), Some(btn)) => {
+      let top_inset = btn.1 - card.1
+      let right_inset = card.0 + card.2 - (btn.0 + btn.2)
+      let bottom_inset = card.1 + card.3 - (btn.1 + btn.3)
+      require_approx(top_inset, 5.0, 0.2, "code Copy button top inset must be 5.0pt")
+      require_approx(right_inset, 5.0, 0.2, "code Copy button right inset must be 5.0pt")
+      require_approx(bottom_inset, 5.0, 0.2, "code Copy button bottom inset must be 5.0pt")
+      require_approx(top_inset, right_inset, 0.2, "code Copy button top and right insets must match")
+    }
+    _ => panic("failed to locate code card header and Copy button rects")
+  }
+
+  // 2. Table card
+  let tbl_doc = parse_markdown("| A | B |\n| :--- | ---: |\n| 1 | 2 |\n")
+  let t_tbl = ui::Tester::tree(
+    w=root_w,
+    h=320.0,
+    fn(root) {
+      let _ = root.padding(view::Live::Is((pad, pad, pad, pad)))
+      let _ = markdown_doc_view(root, fn() { tbl_doc }, theme_by=fn() { th }, copy_buttons=true)
+    },
+  )
+  t_tbl.frame()
+
+  let tbl_copy_text = t_tbl.rect_of("Copy")
+  require(tbl_copy_text is Some(_), "table card Copy text must render")
+  let tbl_rects = t_tbl.drawn_rects()
+  let mut tbl_card : Option[(Double, Double, Double, Double)] = Option::None
+  let mut tbl_btn : Option[(Double, Double, Double, Double)] = Option::None
+  match tbl_copy_text {
+    Some(ct) => {
+      let mut i = 0
+      while i < tbl_rects.length() {
+        let rc = tbl_rects[i]
+        if rc.4 == th.table_head_bg && rc.2 >= expected_card_w - 0.5 && rc.1 <= ct.1 && rc.1 + rc.3 >= ct.1 + ct.3 {
+          tbl_card = Some((rc.0, rc.1, rc.2, rc.3))
+        }
+        if rc.4 == th.bg &&
+        rc.2 < 120.0 &&
+        rc.0 <= ct.0 &&
+        rc.0 + rc.2 >= ct.0 + ct.2 &&
+        rc.1 <= ct.1 &&
+        rc.1 + rc.3 >= ct.1 + ct.3 {
+          tbl_btn = Some((rc.0, rc.1, rc.2, rc.3))
+        }
+        i = i + 1
+      }
+    }
+    Option::None => ()
+  }
+  match (tbl_card, tbl_btn) {
+    (Some(card), Some(btn)) => {
+      let top_inset = btn.1 - card.1
+      let right_inset = card.0 + card.2 - (btn.0 + btn.2)
+      let bottom_inset = card.1 + card.3 - (btn.1 + btn.3)
+      require_approx(top_inset, 5.0, 0.2, "table Copy button top inset must be 5.0pt")
+      require_approx(right_inset, 5.0, 0.2, "table Copy button right inset must be 5.0pt")
+      require_approx(bottom_inset, 5.0, 0.2, "table Copy button bottom inset must be 5.0pt")
+      require_approx(top_inset, right_inset, 0.2, "table Copy button top and right insets must match")
+    }
+    _ => panic("failed to locate table card header and Copy button rects")
+  }
+}

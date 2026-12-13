@@ -1,0 +1,268 @@
+// Syntax-highlighted code block card with header bar, wrap toggle, and copy action.
+
+import "highlight"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+fn token_color(kind : highlight::TokenKind, theme : MdTheme) -> Int64 {
+  match kind {
+    highlight::TokenKind::Keyword | highlight::TokenKind::Tag => theme.hl_keyword
+    highlight::TokenKind::Type | highlight::TokenKind::Namespace => theme.hl_type
+    highlight::TokenKind::Function | highlight::TokenKind::Attribute => theme.hl_function
+    highlight::TokenKind::String | highlight::TokenKind::DiffAdd => theme.hl_string
+    highlight::TokenKind::Number | highlight::TokenKind::Constant | highlight::TokenKind::DiffDel =>
+    theme.hl_number
+    highlight::TokenKind::Comment => theme.hl_comment
+    highlight::TokenKind::Operator
+    | highlight::TokenKind::Punctuation
+    | highlight::TokenKind::Property
+    | highlight::TokenKind::DiffHeader => theme.hl_operator
+    highlight::TokenKind::Plain | highlight::TokenKind::Variable => theme.text
+  }
+}
+
+///| Highlight `code` in `lang` into `text::Run` spans using `highlight`.
+///| Unknown languages safely fall back to plain monospace runs.
+pub fn highlight_code_runs(
+  lang : String,
+  code : String,
+  theme : MdTheme,
+  code_face : Option[Int],
+) -> Array[text::Run] {
+  if code.length() == 0 {
+    return [text::span("", mono=true, color=theme.text, face=code_face)]
+  }
+  match highlight::resolve_language(lang) {
+    Option::None => [text::span(code, mono=true, color=theme.text, face=code_face)]
+    Some(resolved) => {
+      let spans = highlight::highlight(resolved, code)
+      if spans.length() == 0 {
+        return [text::span(code, mono=true, color=theme.text, face=code_face)]
+      }
+      let out : Array[text::Run] = []
+      let mut i = 0
+      while i < spans.length() {
+        let sp = spans[i]
+        if sp.end > sp.start && sp.end <= code.length() {
+          let seg = code.slice(sp.start, sp.end)
+          let col = token_color(sp.kind, theme)
+          out.push(text::span(seg, mono=true, color=col, face=code_face))
+        }
+        i = i + 1
+      }
+      if out.length() == 0 {
+        [text::span(code, mono=true, color=theme.text, face=code_face)]
+      } else {
+        out
+      }
+    }
+  }
+}
+
+///| Render a fenced or indented code block card inside `p`.
+pub fn code_block_view(
+  p : view::View,
+  lang_by : () -> String,
+  code_by : () -> String,
+  incomplete_by : () -> Bool,
+  theme_by : () -> MdTheme,
+  typo_by : () -> MdTypography,
+  copy_buttons : Bool,
+  on_copy : (String) -> Unit,
+  loc~ : String = "",
+) -> Unit {
+  let wrapped = signals::signal(false)
+  let copied = signals::signal(false)
+  let copied_off : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+  let _ = p.owns(fn() { (copied_off.v)() })
+
+  let _ = p
+  .row(view::Live::Is(false), loc=loc)
+  .lines_up(view::Live::Is(Option::None), loc=loc)
+  .radius(view::Live::Is(10.0), loc=loc)
+  .clips(view::Live::Is(true), loc=loc)
+  .ground(view::Live::By(fn() { theme_by().code_bg }), loc=loc)
+  .edge(view::Live::By(fn() { (1.0, theme_by().code_border) }), loc=loc)
+
+  // Header bar: language label on the left, wrap & copy buttons on the right.
+  let _ = p.box(fn(hdr) {
+    let _ = hdr
+    .row(view::Live::Is(true), loc=loc)
+    .padding(view::Live::Is((12.0, 5.0, 5.0, 5.0)), loc=loc)
+    .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+    .ground(view::Live::By(fn() { theme_by().code_header_bg }), loc=loc)
+
+    // Language badge + optional streaming marker
+    let _ = hdr.box(fn(lhs) {
+      let _ = lhs
+      .row(view::Live::Is(true), loc=loc)
+      .grow(view::Live::Is(1.0), loc=loc)
+      .gap(view::Live::Is(6.0), loc=loc)
+      .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+      let _ = lhs.box(fn(lbl) {
+        let _ = lbl
+        .words(
+          view::Live::By(fn() {
+            let l = lang_by()
+            let base = if l.length() > 0 { l } else { "text" }
+            if incomplete_by() { base + " ..." } else { base }
+          }),
+          look=view::WordsLook::of(11.5, weight=500, line=16.0, wrap=false),
+          loc=loc,
+        )
+        .ink(view::Live::By(fn() { theme_by().muted }), loc=loc)
+      }, loc=loc)
+    }, loc=loc)
+
+    // Action buttons (wrap toggle + copy)
+    let _ = hdr.box(fn(rhs) {
+      let _ = rhs
+      .row(view::Live::Is(true), loc=loc)
+      .gap(view::Live::Is(6.0), loc=loc)
+      .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+
+      // Wrap toggle button
+      let _ = rhs.box(fn(btn) {
+        let _ = btn
+        .row(view::Live::Is(true), loc=loc)
+        .padding(view::Live::Is((8.0, 3.0, 8.0, 3.0)), loc=loc)
+        .radius(view::Live::Is(5.0), loc=loc)
+        .ground(
+          view::Live::By(fn() {
+            if wrapped.get() {
+              with_alpha(theme_by().accent, 0.14)
+            } else {
+              theme_by().code_bg
+            }
+          }),
+          loc=loc,
+        )
+        .edge(view::Live::By(fn() { (1.0, theme_by().code_border) }), loc=loc)
+        .cursor(view::Live::Is(Some(view::Cursor::Hand)), loc=loc)
+        .says(
+          view::Live::By(fn() {
+            Some(view::said(
+              view::Role::Button,
+              label=if wrapped.get() { "Unwrap" } else { "Wrap" },
+            ))
+          }),
+          loc=loc,
+        )
+        .on_press(fn() { wrapped.set(!wrapped.get()) })
+        let _ = btn.box(fn(t) {
+          let _ = t
+          .words(
+            view::Live::By(fn() { if wrapped.get() { "Wrapped" } else { "Wrap" } }),
+            look=view::WordsLook::of(11.0, weight=500, line=15.0, wrap=false),
+            loc=loc,
+          )
+          .ink(
+            view::Live::By(fn() {
+              if wrapped.get() { theme_by().accent } else { theme_by().muted }
+            }),
+            loc=loc,
+          )
+        }, loc=loc)
+      }, loc=loc)
+
+      if copy_buttons {
+        let _ = rhs.box(fn(btn) {
+          let _ = btn
+          .row(view::Live::Is(true), loc=loc)
+          .padding(view::Live::Is((8.0, 3.0, 8.0, 3.0)), loc=loc)
+          .radius(view::Live::Is(5.0), loc=loc)
+          .ground(view::Live::By(fn() { theme_by().code_bg }), loc=loc)
+          .edge(view::Live::By(fn() { (1.0, theme_by().code_border) }), loc=loc)
+          .cursor(view::Live::Is(Some(view::Cursor::Hand)), loc=loc)
+          .says(
+            view::Live::By(fn() {
+              Some(view::said(
+                view::Role::Button,
+                label=if copied.get() { "Copied" } else { "Copy" },
+              ))
+            }),
+            loc=loc,
+          )
+          .on_press(fn() {
+            let src = signals::untracked(code_by)
+            on_copy(src)
+            (copied_off.v)()
+            copied.set(true)
+            copied_off.v = btn.at_moment(
+              btn.logic_at() + 1800.0,
+              fn() { copied.set(false) },
+              loc=loc,
+            )
+          })
+          let _ = btn.box(fn(t) {
+            let _ = t
+            .words(
+              view::Live::By(fn() { if copied.get() { "Copied" } else { "Copy" } }),
+              look=view::WordsLook::of(11.0, weight=500, line=15.0, wrap=false),
+              loc=loc,
+            )
+            .ink(
+              view::Live::By(fn() {
+                if copied.get() { theme_by().accent } else { theme_by().muted }
+              }),
+              loc=loc,
+            )
+          }, loc=loc)
+        }, loc=loc)
+      }
+    }, loc=loc)
+  }, loc=loc)
+
+  // 1pt divider under header
+  let _ = p.box(fn(rule) {
+    let _ = rule
+    .fills_across(view::Live::Is(true), loc=loc)
+    .height(view::Live::Is(Some(1.0)), loc=loc)
+    .ground(view::Live::By(fn() { theme_by().code_border }), loc=loc)
+  }, loc=loc)
+
+  // Code body (either horizontally scrollable or line-wrapped)
+  let runs_now = signals::computed(fn(_) {
+    let th = theme_by()
+    let ty = typo_by()
+    highlight_code_runs(lang_by(), code_by(), th, ty.code_face)
+  })
+  let draw_code = fn(w : view::View, is_wrap : Bool) {
+    let look = fn() -> view::WordsLook {
+      let ty = typo_by()
+      let cs = if ty.code_scale > 0.0 { ty.code_scale } else { 0.9 }
+      let sz = ty.base_size() * cs
+      view::WordsLook::of(sz, weight=400, line=sz * 1.55, wrap=is_wrap)
+    }
+    let _ = w
+    .words_runs(view::Live::By(fn() { runs_now.get() }), loc=loc)
+    .words_look(view::Live::By(look), loc=loc)
+    .runs_look(view::Live::Is(view::runs_plain), loc=loc)
+    .words_breaks(view::Live::Is(true), loc=loc)
+    .ink(view::Live::By(fn() { theme_by().text }), loc=loc)
+    let _ = ui::words_shaped(w, fn() { ui::WordsShape::Code(p.id()) })
+  }
+
+  let _ = p.box(fn(body) {
+    body.pick(fn() { if wrapped.get() { 1 } else { 0 } }, fn(q, mode) {
+      if mode == 1 {
+        let _ = q.padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)), loc=loc)
+        let _ = q.box(fn(w) { draw_code(w, true) }, loc=loc)
+      } else {
+        let _ = q.scrolls(
+          view::Scroll::across(),
+          slop=ui::touch_slop(),
+          bar=ui::tree_scroll_bar(),
+          fn(held) {
+            let _ = held
+            .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)), loc=loc)
+            .lines_up(view::Live::Is(Some(view::Along::Start)), loc=loc)
+            let _ = held.box(fn(w) { draw_code(w, false) }, loc=loc)
+          },
+        )
+      }
+    }, loc=loc)
+  }, loc=loc)
+}

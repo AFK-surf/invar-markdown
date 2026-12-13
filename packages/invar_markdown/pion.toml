@@ -1,0 +1,15 @@
+[package]
+name = "invar_markdown"
+version = "0.1.0"
+
+[dependencies]
+ui = { workspace = true }
+view = { workspace = true }
+signals = { workspace = true }
+text = { workspace = true }
+paint = { workspace = true }
+dmath = { workspace = true }
+collections = { workspace = true }
+headless = { workspace = true }
+markdown = { workspace = true }
+highlight = { workspace = true }

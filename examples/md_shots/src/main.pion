@@ -1,0 +1,75 @@
+// Offscreen 3x Light & Dark Markdown showcase renderer (macOS Metal / Linux GLES3).
+// Set `MD_SHOTS_OUT=<dir>` to choose the output directory (defaults to `./out`).
+
+import "film"
+import "invar_markdown"
+import "view"
+
+fn showcase_markdown() -> String {
+  "# Invar Markdown Renderer\n\n" +
+  "## Rich Typography & Inline Styles\n\n" +
+  "### Nested Formatting & Links\n\n" +
+  "Supports **bold**, *italic*, ***bold italic***, ~~strikethrough~~, `inline_code`, " +
+  "and clickable [Example Docs](https://example.com/docs) with consistent baseline alignment.\n\n" +
+  "- Top-level bullet item\n" +
+  "  - Nested bullet level 2\n" +
+  "    - Deep bullet level 3\n\n" +
+  "1. Ordered step one\n" +
+  "2. Ordered step two\n\n" +
+  "- [x] GFM tables with column alignment\n" +
+  "- [ ] Streaming diagram plugin\n\n" +
+  "> Blockquotes collapse margins cleanly.\n" +
+  ">\n" +
+  "> > Nested blockquotes preserve hierarchy and muted ink.\n\n" +
+  "```pion\n" +
+  "pub fn fib(n : Int) -> Int {\n" +
+  "  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }\n" +
+  "}\n" +
+  "```\n\n" +
+  "| Feature | Alignment | Metric |\n" +
+  "| :--- | :---: | ---: |\n" +
+  "| Inline Code | `centered` | **100%** |\n" +
+  "| Column Widths | `measured` | **3x** |\n" +
+  "| Theme Tokens | `semantic` | **Light/Dark** |\n\n" +
+  "---\n"
+}
+
+fn render_shot(path : String, dark : Bool) -> Unit {
+  let theme = if dark { invar_markdown::MdTheme::dark() } else { invar_markdown::MdTheme::light() }
+  let doc = invar_markdown::parse_markdown(showcase_markdown())
+  film::picture_tree(
+    fn(root : view::View) -> Unit {
+      let _ = root
+      .fill()
+      .ground(view::Live::Is(theme.bg))
+      .padding(view::Live::Is((24.0, 20.0, 24.0, 20.0)))
+      let _ = invar_markdown::MarkdownView(
+        root,
+        doc_by=fn() { doc },
+        theme=theme,
+        document=true,
+        copy_buttons=true,
+      )
+    },
+    path=path,
+    w=620.0,
+    h=960.0,
+    scale=3.0,
+    dark=dark,
+  )
+}
+
+pub fn main(world : World) -> Int {
+  let out_dir = match env_get(world, "MD_SHOTS_OUT") {
+    Some(d) if d.length() > 0 => d
+    _ => "out"
+  }
+  let _ = fs_mkdir_p(world, out_dir)
+  let light_path = out_dir + "/light.png"
+  let dark_path = out_dir + "/dark.png"
+  render_shot(light_path, false)
+  render_shot(dark_path, true)
+  let _ = film::flush_pictures()
+  io_println(world, "wrote " + light_path + " and " + dark_path)
+  0
+}

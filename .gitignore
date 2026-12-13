@@ -1,0 +1,8 @@
+.pion/
+out/
+*.png
+*.mp4
+*.bundle
+*.patch
+check.log
+.DS_Store

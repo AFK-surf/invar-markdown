@@ -1,0 +1,464 @@
+// True GFM table layout and rendering with column width measurement,
+// real Left/Center/Right alignment, horizontal scrolling, fit-to-width scaling,
+// and optional Markdown copy button.
+
+import "collections"
+import "dmath"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+let table_cell_pad_x : Double = 12.0
+let table_cell_pad_y : Double = 8.0
+
+///| Compute column widths `(widths, total_width)` for measured cell extents `(min_w, max_w)`.
+///| Proportional distribution fills `avail` cleanly when columns wrap; narrower tables keep
+///| their natural width; wider tables either scroll horizontally or scale down under `fit`.
+pub fn compute_table_widths(
+  extents : Array[Array[(Double, Double)]],
+  avail : Double,
+  fit : Bool,
+) -> (Array[Double], Double) {
+  let cols = if extents.length() > 0 { extents[0].length() } else { 0 }
+  if cols == 0 {
+    return ([], 0.0)
+  }
+  let least = 52.0 + table_cell_pad_x * 2.0
+  let readable = if fit { 56.0 } else { 182.0 }
+  let mins = Array::make(cols, least)
+  let maxs = Array::make(cols, least)
+  let mut r = 0
+  while r < extents.length() {
+    let row = extents[r]
+    let mut k = 0
+    while k < cols {
+      let (lo, hi) = if k < row.length() { row[k] } else { (0.0, 0.0) }
+      let cap = if hi < readable { hi } else { readable }
+      let floor = if fit { cap } else if lo > cap { lo } else { cap }
+      let pad = table_cell_pad_x * 2.0
+      if floor + pad > mins[k] {
+        mins[k] = floor + pad
+      }
+      if hi + pad > maxs[k] {
+        maxs[k] = hi + pad
+      }
+      k = k + 1
+    }
+    r = r + 1
+  }
+  let mut sum_min = 0.0
+  let mut sum_max = 0.0
+  let mut k = 0
+  while k < cols {
+    sum_min = sum_min + mins[k]
+    sum_max = sum_max + maxs[k]
+    k = k + 1
+  }
+  let widths = if avail <= 0.0 || sum_max <= avail {
+    maxs
+  } else if sum_min >= avail {
+    mins
+  } else {
+    let span = sum_max - sum_min
+    let ws = collections::arr_makei(cols, fn(c) {
+      dmath::round_half_up(mins[c] + (maxs[c] - mins[c]) * (avail - sum_min) / span)
+    })
+    let mut before = 0.0
+    let mut c = 0
+    while c < cols - 1 {
+      before = before + ws[c]
+      c = c + 1
+    }
+    ws[cols - 1] = avail - before
+    ws
+  }
+  let mut total = 0.0
+  k = 0
+  while k < cols {
+    total = total + widths[k]
+    k = k + 1
+  }
+  (widths, total)
+}
+
+///| When a table's natural width `total` is narrower than the container `avail`,
+///| distribute the surplus width proportionally across all columns so the table
+///| fills its card evenly without dumping all extra width into the last column.
+pub fn distribute_table_widths(
+  ws : Array[Double],
+  total : Double,
+  avail : Double,
+) -> (Array[Double], Double) {
+  let cols = ws.length()
+  if cols == 0 || avail <= total || total <= 0.0 {
+    return (ws, total)
+  }
+  let extra = avail - total
+  let out = collections::arr_makei(cols, fn(c) {
+    dmath::round_half_up(ws[c] + extra * ws[c] / total)
+  })
+  let mut before = 0.0
+  let mut c = 0
+  while c < cols - 1 {
+    before = before + out[c]
+    c = c + 1
+  }
+  out[cols - 1] = avail - before
+  (out, avail)
+}
+
+fn align_to_along(a : MdAlign) -> view::Along {
+  match a {
+    MdAlign::Center => view::Along::Middle
+    MdAlign::Right => view::Along::End
+    MdAlign::Left | MdAlign::Plain => view::Along::Start
+  }
+}
+
+fn table_words_look(head : Bool, typo : MdTypography, scale : Double) -> view::WordsLook {
+  let base = typo.base_size()
+  let sz = (if head { base * 0.88 } else { base * 0.93 }) * scale
+  let lh = if typo.line_height > 0.0 { typo.line_height } else { 1.55 }
+  view::WordsLook::of(sz, weight=if head { 600 } else { 400 }, line=sz * lh, wrap=true)
+}
+
+///| Render a GFM `MdTable` inside `p`.
+pub fn md_table_view(
+  p : view::View,
+  table_by : () -> Option[MdTable],
+  theme_by : () -> MdTheme,
+  typo_by : () -> MdTypography,
+  copy_buttons : Bool,
+  fit_tables : Bool,
+  on_link : (String) -> Unit,
+  on_copy : (String) -> Unit,
+  loc~ : String = "",
+) -> Unit {
+  let copied = signals::signal(false)
+  let copied_off : signals::Ref[() -> Unit] = signals::ref_new(fn() { })
+  let _ = p.owns(fn() { (copied_off.v)() })
+
+  let across = view::Scroll::across()
+  let table_id = across.serial()
+
+  let _ = p.by_room(fn(outer, given) {
+    // Bordered outer card frame stacked vertically: toolbar above separator above table body.
+    let _ = outer
+    .row(view::Live::Is(false), loc=loc)
+    .fills_across(view::Live::Is(true), loc=loc)
+    .lines_up(view::Live::Is(Option::None), loc=loc)
+    .radius(view::Live::Is(10.0), loc=loc)
+    .clips(view::Live::Is(true), loc=loc)
+    .ground(view::Live::By(fn() { theme_by().bg }), loc=loc)
+    .edge(view::Live::By(fn() { (1.0, theme_by().table_border) }), loc=loc)
+
+    let room = fn() -> Double {
+      let w = given.width()
+      if w > 0.0 { w } else { 0.0 }
+    }
+
+    let cell_runs = fn(cell : Array[MdInline], head : Bool) -> Array[text::Run] {
+      let th = theme_by()
+      let ty = typo_by()
+      inlines_to_runs(cell, th, if head { 600 } else { 400 }, ty.text_face, ty.code_face)
+    }
+
+    let cells_of = fn(t : MdTable) -> Array[Array[view::TrackCell]] {
+      let th = theme_by()
+      let ty = typo_by()
+      let head_look = table_words_look(true, ty, 1.0)
+      let body_look = table_words_look(false, ty, 1.0)
+      let rl = md_runs_look(th, ty)
+      let all_rows : Array[Array[Array[MdInline]]] = [t.headers]
+      let mut ri = 0
+      while ri < t.rows.length() {
+        all_rows.push(t.rows[ri])
+        ri = ri + 1
+      }
+      collections::arr_mapi(all_rows, fn(r, row) {
+        let is_head = r == 0
+        let look = if is_head { head_look } else { body_look }
+        collections::arr_map(row, fn(cell) {
+          view::TrackCell::Said(cell_runs(cell, is_head), look, rl)
+        })
+      })
+    }
+
+    let tracks = outer.tracks(
+      fn() {
+        match table_by() {
+          Some(t) => cells_of(t)
+          Option::None => []
+        }
+      },
+      room,
+      fn(extents, avail) {
+        let pairs = collections::arr_map(extents, fn(row) {
+          collections::arr_map(row, fn(e) { (e.least, e.whole) })
+        })
+        compute_table_widths(pairs, avail, fit_tables)
+      },
+    )
+    let raw_widths = tracks.widths
+
+    let scale_fn = fn() -> Double {
+      if !fit_tables {
+        return 1.0
+      }
+      let total = raw_widths().1
+      let avail = room()
+      if total > avail && avail > 0.0 { avail / total } else { 1.0 }
+    }
+
+    let final_widths = fn() -> (Array[Double], Double) {
+      let (ws, total) = raw_widths()
+      let k = scale_fn()
+      let avail = room()
+      if k == 1.0 {
+        distribute_table_widths(ws, total, avail)
+      } else {
+        (collections::arr_map(ws, fn(w) { w * k }), total * k)
+      }
+    }
+
+    // Optional compact toolbar strip aligned with the code block header bar.
+    if copy_buttons {
+      let _ = outer.box(fn(bar) {
+        let _ = bar
+        .row(view::Live::Is(true), loc=loc)
+        .fills_across(view::Live::Is(true), loc=loc)
+        .padding(view::Live::Is((12.0, 5.0, 5.0, 5.0)), loc=loc)
+        .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+        .ground(view::Live::By(fn() { theme_by().table_head_bg }), loc=loc)
+        let _ = bar.box(fn(lhs) {
+          let _ = lhs
+          .row(view::Live::Is(true), loc=loc)
+          .grow(view::Live::Is(1.0), loc=loc)
+          .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+          let _ = lhs.box(fn(lbl) {
+            let _ = lbl
+            .words(
+              view::Live::Is("Table"),
+              look=view::WordsLook::of(11.5, weight=500, line=16.0, wrap=false),
+              loc=loc,
+            )
+            .ink(view::Live::By(fn() { theme_by().muted }), loc=loc)
+          }, loc=loc)
+        }, loc=loc)
+        let _ = bar.box(fn(btn) {
+          let _ = btn
+          .row(view::Live::Is(true), loc=loc)
+          .padding(view::Live::Is((8.0, 3.0, 8.0, 3.0)), loc=loc)
+          .radius(view::Live::Is(5.0), loc=loc)
+          .ground(view::Live::By(fn() { theme_by().bg }), loc=loc)
+          .edge(view::Live::By(fn() { (1.0, theme_by().table_border) }), loc=loc)
+          .cursor(view::Live::Is(Some(view::Cursor::Hand)), loc=loc)
+          .says(
+            view::Live::By(fn() {
+              Some(view::said(
+                view::Role::Button,
+                label=if copied.get() { "Copied" } else { "Copy table" },
+              ))
+            }),
+            loc=loc,
+          )
+          .on_press(fn() {
+            match signals::untracked(table_by) {
+              Some(tb) => {
+                on_copy(table_to_markdown(tb))
+                (copied_off.v)()
+                copied.set(true)
+                copied_off.v = btn.at_moment(
+                  btn.logic_at() + 1800.0,
+                  fn() { copied.set(false) },
+                  loc=loc,
+                )
+              }
+              Option::None => ()
+            }
+          })
+          let _ = btn.box(fn(lbl) {
+            let _ = lbl
+            .words(
+              view::Live::By(fn() { if copied.get() { "Copied" } else { "Copy" } }),
+              look=view::WordsLook::of(11.0, weight=500, line=15.0, wrap=false),
+              loc=loc,
+            )
+            .ink(
+              view::Live::By(fn() {
+                if copied.get() { theme_by().accent } else { theme_by().muted }
+              }),
+              loc=loc,
+            )
+          }, loc=loc)
+        }, loc=loc)
+      }, loc=loc)
+      let _ = outer.box(fn(sep) {
+        let _ = sep
+        .fills_across(view::Live::Is(true), loc=loc)
+        .height(view::Live::Is(Some(1.0)), loc=loc)
+        .ground(view::Live::By(fn() { theme_by().table_border }), loc=loc)
+      }, loc=loc)
+    }
+
+    let build_frame = fn(host_box : view::View) {
+      let _ = headless::table(host_box, made_for=loc, fn(frame, tb) {
+        let _ = frame.width(
+          view::Live::By(fn() {
+            let total = final_widths().1
+            let avail = room()
+            Some(if total > avail { total } else { avail })
+          }),
+          loc=loc,
+        )
+        let row_count = fn() -> Int {
+          match table_by() {
+            Some(t) => t.rows.length() + 1
+            Option::None => 0
+          }
+        }
+        let row_indices = fn() -> Array[Int] { collections::arr_makei(row_count(), fn(i) { i }) }
+
+        frame.each(row_indices, fn(r) { r }, fn(line, r_sig) {
+          let r = r_sig.untracked()
+          let is_head = r == 0
+          let _ = tb.row(line, fn(cells, tr) {
+            let _ = cells
+            .row(view::Live::Is(true), loc=loc)
+            .lines_up(view::Live::Is(Option::None), loc=loc)
+            .ground(
+              view::Live::By(fn() {
+                if is_head { theme_by().table_head_bg } else { 0L }
+              }),
+              loc=loc,
+            )
+
+            let col_indices = fn() -> Array[Int] {
+              collections::arr_makei(final_widths().0.length(), fn(k) { k })
+            }
+            cells.each(col_indices, fn(k) { k }, fn(cell, k_sig) {
+              let k = k_sig.untracked()
+              let make_cell = fn(v : view::View, body : (view::View) -> Unit) {
+                if is_head {
+                  let _ = tr.header(v, in_node=true, body, loc=loc)
+                } else {
+                  let _ = tr.cell(v, in_node=true, body, loc=loc)
+                }
+              }
+              make_cell(cell, fn(c) {
+                ui::words_hit_box(c)
+                let _ = ui::words_shaped(c, fn() { ui::WordsShape::Cell(table_id, r, k, is_head) })
+                let col_align = fn() -> MdAlign {
+                  match table_by() {
+                    Some(t) => if k < t.align.length() { t.align[k] } else { MdAlign::Plain }
+                    Option::None => MdAlign::Plain
+                  }
+                }
+                let cell_inlines = fn() -> Array[MdInline] {
+                  match table_by() {
+                    Some(t) =>
+                    if is_head {
+                      if k < t.headers.length() { t.headers[k] } else { [] }
+                    } else if r - 1 < t.rows.length() {
+                      let row = t.rows[r - 1]
+                      if k < row.length() { row[k] } else { [] }
+                    } else {
+                      []
+                    }
+                    Option::None => []
+                  }
+                }
+                let _ = c
+                .sets_together(
+                  fn() {
+                    let (ws, _) = final_widths()
+                    let w = if k < ws.length() { ws[k] } else { 0.0 }
+                    (w, scale_fn(), align_to_along(col_align()))
+                  },
+                  fn(st) {
+                    let (w, sc, al) = st
+                    let _ = c
+                    .width(view::Live::Is(Some(w)), loc=loc)
+                    .padding(
+                      view::Live::Is((
+                        table_cell_pad_x * sc,
+                        table_cell_pad_y * sc,
+                        table_cell_pad_x * sc,
+                        table_cell_pad_y * sc,
+                      )),
+                      loc=loc,
+                    )
+                    .lies_along(view::Live::Is(if is_head { view::Lies::Middle } else { view::Lies::Start }), loc=loc)
+                    .lines_up(view::Live::Is(Some(al)), loc=loc)
+                  },
+                )
+
+                let _ = c.box(fn(w_box) {
+                  let runs_now = signals::computed(fn(_) { cell_runs(cell_inlines(), is_head) })
+                  let runs_fn = fn() { runs_now.get() }
+                  let _ = w_box
+                  .words_runs(view::Live::By(runs_fn), loc=loc)
+                  .sets_together(
+                    fn() {
+                      let th = theme_by()
+                      let ty = typo_by()
+                      (
+                        table_words_look(is_head, ty, scale_fn()),
+                        md_runs_look(th, ty),
+                        th.text,
+                      )
+                    },
+                    fn(s) {
+                      let _ = w_box
+                      .words_look(view::Live::Is(s.0), loc=loc)
+                      .runs_look(view::Live::Is(s.1), loc=loc)
+                      .ink(view::Live::Is(s.2), loc=loc)
+                    },
+                  )
+                  bind_words_links(w_box, runs_fn, on_link)
+                }, loc=loc)
+              })
+            }, loc=loc)
+          }, loc=loc)
+
+          // 1pt horizontal row separator under every row except the last.
+          let _ = line.box(fn(rule) {
+            let _ = rule
+            .fills_across(view::Live::Is(true), loc=loc)
+            .sets_together(
+              fn() { (r < row_count() - 1, theme_by().table_border) },
+              fn(st) {
+                let (show_rule, col) = st
+                let _ = rule
+                .height(view::Live::Is(Some(if show_rule { 1.0 } else { 0.0 })), loc=loc)
+                .ground(view::Live::Is(if show_rule { col } else { 0L }), loc=loc)
+              },
+            )
+          }, loc=loc)
+        }, loc=loc)
+      })
+    }
+
+    if fit_tables {
+      let _ = outer.box(fn(whole) {
+        let _ = whole.fills_across(view::Live::Is(true), loc=loc)
+        build_frame(whole)
+      }, loc=loc)
+    } else {
+      let _ = outer.box(fn(sc) {
+        let _ = sc.fills_across(view::Live::Is(true), loc=loc)
+        let _ = sc.scrolls(
+          across,
+          slop=ui::touch_slop(),
+          bar=ui::tree_scroll_bar(),
+          fn(held) {
+            let _ = held.lines_up(view::Live::Is(Some(view::Along::Start)), loc=loc)
+            build_frame(held)
+          },
+        )
+      }, loc=loc)
+    }
+  }, loc=loc)
+}

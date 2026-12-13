@@ -1,0 +1,138 @@
+// Semantic theme tokens and typography settings for Markdown rendering.
+
+///| Semantic color palette for Markdown prose, code blocks, tables, and syntax highlighting.
+///| All colors are packed RRGGBBAA `Int64` values.
+#derive(Eq)
+pub struct MdTheme {
+  pub dark : Bool
+  pub bg : Int64
+  pub text : Int64
+  pub muted : Int64
+  pub subtle : Int64
+  pub accent : Int64
+  pub line : Int64
+  pub line_strong : Int64
+  pub surface : Int64
+  pub code_bg : Int64
+  pub code_border : Int64
+  pub code_header_bg : Int64
+  pub inline_code_bg : Int64
+  pub inline_code_text : Int64
+  pub quote_bar : Int64
+  pub table_head_bg : Int64
+  pub table_border : Int64
+  // 7-token syntax highlighting palette
+  pub hl_keyword : Int64
+  pub hl_type : Int64
+  pub hl_function : Int64
+  pub hl_string : Int64
+  pub hl_number : Int64
+  pub hl_comment : Int64
+  pub hl_operator : Int64
+}
+
+///| Crisp, high-contrast neutral light theme.
+pub fn MdTheme::light() -> MdTheme {
+  MdTheme::{
+    dark: false,
+    bg: 0xFFFFFFFFL,
+    text: 0x18181BFFL,
+    muted: 0x52525BFFL,
+    subtle: 0x71717AFFL,
+    accent: 0x2563EBFFL,
+    line: 0xE4E4E7FFL,
+    line_strong: 0xD4D4D8FFL,
+    surface: 0xF4F4F5FFL,
+    code_bg: 0xFAFAFBFFL,
+    code_border: 0xE4E4E7FFL,
+    code_header_bg: 0xF4F4F5FFL,
+    inline_code_bg: 0xF1F1F4FFL,
+    inline_code_text: 0xBE185DFFL,
+    quote_bar: 0xD4D4D8FFL,
+    table_head_bg: 0xF4F4F5FFL,
+    table_border: 0xE4E4E7FFL,
+    hl_keyword: 0x9333EAFFL,
+    hl_type: 0x0284C7FFL,
+    hl_function: 0x2563EBFFL,
+    hl_string: 0x15803DFFL,
+    hl_number: 0xC2410CFFL,
+    hl_comment: 0x71717AFFL,
+    hl_operator: 0x52525BFFL,
+  }
+}
+
+///| Balanced, high-contrast neutral dark theme.
+pub fn MdTheme::dark() -> MdTheme {
+  MdTheme::{
+    dark: true,
+    bg: 0x0F1115FFL,
+    text: 0xF4F4F5FFL,
+    muted: 0xA1A1AAFFL,
+    subtle: 0x71717AFFL,
+    accent: 0x60A5FAFFL,
+    line: 0x27272AFFL,
+    line_strong: 0x3F3F46FFL,
+    surface: 0x18181BFFL,
+    code_bg: 0x14161BFFL,
+    code_border: 0x272A32FFL,
+    code_header_bg: 0x1B1E26FFL,
+    inline_code_bg: 0x23262FFFL,
+    inline_code_text: 0xF472B6FFL,
+    quote_bar: 0x3F3F46FFL,
+    table_head_bg: 0x191C24FFL,
+    table_border: 0x272A32FFL,
+    hl_keyword: 0xC084FCFFL,
+    hl_type: 0x38BDF8FFL,
+    hl_function: 0x60A5FAFFL,
+    hl_string: 0x4ADE80FFL,
+    hl_number: 0xFB923CFFL,
+    hl_comment: 0x71717AFFL,
+    hl_operator: 0xA1A1AAFFL,
+  }
+}
+
+///| Scale a packed RRGGBBAA color's alpha channel by `factor` in `[0.0, 1.0]`.
+pub fn with_alpha(rgba : Int64, factor : Double) -> Int64 {
+  let clamped = if factor < 0.0 { 0.0 } else if factor > 1.0 { 1.0 } else { factor }
+  let base_a = (rgba & 0xFFL).to_double()
+  let next_a = (base_a * clamped + 0.5).to_int().to_int64() & 0xFFL
+  (rgba & 0xFFFFFF00L) | next_a
+}
+
+///| Typography configuration for Markdown rendering.
+#derive(Eq)
+pub struct MdTypography {
+  pub size : Double
+  pub line_height : Double
+  pub prose_scale : Double
+  pub code_scale : Double
+  pub document : Bool
+  pub text_face : Option[Int]
+  pub code_face : Option[Int]
+}
+
+///| Default typography: 14pt base size, 1.55 line height, 1.0 prose scale, 0.9 code scale.
+pub fn MdTypography::default() -> MdTypography {
+  MdTypography::{
+    size: 14.0,
+    line_height: 1.55,
+    prose_scale: 1.0,
+    code_scale: 0.9,
+    document: false,
+    text_face: Option::None,
+    code_face: Option::None,
+  }
+}
+
+///| Effective base prose font size in logical points.
+pub fn MdTypography::base_size(self : MdTypography) -> Double {
+  let sz = if self.size > 0.0 { self.size } else { 14.0 }
+  let ps = if self.prose_scale > 0.0 { self.prose_scale } else { 1.0 }
+  sz * ps
+}
+
+///| Effective line height in logical points for a given font size.
+pub fn MdTypography::line_px(self : MdTypography, font_size : Double) -> Double {
+  let lh = if self.line_height > 0.0 { self.line_height } else { 1.55 }
+  font_size * lh
+}

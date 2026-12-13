@@ -1,0 +1,743 @@
+// Top-level Markdown view renderer: block dispatch, CSS margin collapsing,
+// nested lists & GFM task checkboxes, blockquotes, horizontal rules, and streaming reuse.
+
+import "collections"
+import "dmath"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+let md_quote_bar_w : Double = 3.0
+let md_quote_pad_x : Double = 12.0
+let md_marker_w : Double = 20.0
+let md_marker_gap : Double = 5.0
+let md_task_side : Double = 14.0
+let md_rule_h : Double = 1.0
+
+struct MdCtx {
+  theme : () -> MdTheme
+  typo : () -> MdTypography
+  document : Bool
+  copy_buttons : Bool
+  fit_tables : Bool
+  ink : () -> Int64
+  on_link : (String) -> Unit
+  on_copy : (String) -> Unit
+  code_renderer : (String) -> Option[(view::View, () -> String) -> Unit]
+}
+
+fn MdCtx::base_size(self : MdCtx) -> Double {
+  (self.typo)().base_size()
+}
+
+fn MdCtx::is_document(self : MdCtx) -> Bool {
+  self.document || (self.typo)().document
+}
+
+fn MdCtx::has_custom_code(self : MdCtx, lang : String) -> Bool {
+  (self.code_renderer)(lang) is Some(_)
+}
+
+///| Render a reactive pre-parsed `MdDoc` into `parent`.
+pub fn markdown_doc_view(
+  parent : view::View,
+  doc_by : () -> MdDoc,
+  theme_by? : () -> MdTheme,
+  typography_by? : () -> MdTypography,
+  document~ : Bool = false,
+  copy_buttons~ : Bool = true,
+  fit_tables~ : Bool = false,
+  on_link? : (String) -> Unit,
+  on_copy? : (String) -> Unit,
+  code_renderer? : (String) -> Option[(view::View, () -> String) -> Unit],
+  loc~ : String = "",
+) -> view::View {
+  let theme_fn = match theme_by {
+    Some(f) => f
+    Option::None => fn() { MdTheme::light() }
+  }
+  let typo_fn = match typography_by {
+    Some(f) => f
+    Option::None => fn() { MdTypography::default() }
+  }
+  let on_link_fn = match on_link {
+    Some(f) => f
+    Option::None => fn(_) { }
+  }
+  let on_copy_fn = match on_copy {
+    Some(f) => f
+    Option::None => fn(_) { }
+  }
+  let code_renderer_fn = match code_renderer {
+    Some(f) => f
+    Option::None => fn(_) { Option::None }
+  }
+
+  let ctx = MdCtx::{
+    theme: theme_fn,
+    typo: typo_fn,
+    document,
+    copy_buttons,
+    fit_tables,
+    ink: fn() { theme_fn().text },
+    on_link: on_link_fn,
+    on_copy: on_copy_fn,
+    code_renderer: code_renderer_fn,
+  }
+
+  parent.box(made_for=loc, fn(col) {
+    let blocks_sig = signals::computed(fn(_) { doc_by().blocks }, same=blocks_eq)
+    md_blocks_view(col, ctx, fn() { blocks_sig.get() }, false, loc=loc)
+  }, loc=loc)
+}
+
+///| Render reactive Markdown source text into `parent`.
+pub fn markdown_view(
+  parent : view::View,
+  text_by : () -> String,
+  theme_by? : () -> MdTheme,
+  typography_by? : () -> MdTypography,
+  document~ : Bool = false,
+  copy_buttons~ : Bool = true,
+  fit_tables~ : Bool = false,
+  on_link? : (String) -> Unit,
+  on_copy? : (String) -> Unit,
+  code_renderer? : (String) -> Option[(view::View, () -> String) -> Unit],
+  loc~ : String = "",
+) -> view::View {
+  let doc_sig = signals::computed(fn(_) { parse_markdown(text_by()) }, same=fn(a, b) { a == b })
+  markdown_doc_view(
+    parent,
+    fn() { doc_sig.get() },
+    theme_by?=theme_by,
+    typography_by?=typography_by,
+    document=document,
+    copy_buttons=copy_buttons,
+    fit_tables=fit_tables,
+    on_link?=on_link,
+    on_copy?=on_copy,
+    code_renderer?=code_renderer,
+    loc=loc,
+  )
+}
+
+fn md_block_kind(ctx : MdCtx, b : MdBlock) -> Int {
+  match b {
+    MdBlock::Paragraph(_) => 0
+    MdBlock::Heading(level, _) => 10 + level
+    MdBlock::Quote(_) => 2
+    MdBlock::List(_) => 3
+    MdBlock::CodeBlock(lang, _, _) => if ctx.has_custom_code(lang) { 8 } else { 4 }
+    MdBlock::Rule => 6
+    MdBlock::Table(_) => 7
+  }
+}
+
+fn md_blocks_view(
+  col : view::View,
+  ctx : MdCtx,
+  blocks : () -> Array[MdBlock],
+  tight : Bool,
+  loc~ : String = "",
+) -> Unit {
+  let indices = signals::computed(fn(_) {
+    collections::arr_makei(blocks().length(), fn(i) { i })
+  })
+  col.each(fn() { indices.get() }, fn(i) { i }, fn(slot, i_sig) {
+    let i = i_sig.untracked()
+    let block_at = fn() -> Option[MdBlock] { collections::arr_get(blocks(), i) }
+
+    if i == 0 {
+      let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)), loc=loc)
+    } else {
+      let top_pad = signals::computed(fn(_) {
+        let bs = blocks()
+        match (collections::arr_get(bs, i - 1), collections::arr_get(bs, i)) {
+          (Some(prev), Some(next)) =>
+          md_collapsed_gap(
+            prev,
+            next,
+            ctx.base_size(),
+            ctx.is_document(),
+            tight,
+            fn(l) { ctx.has_custom_code(l) },
+          )
+          _ => 0.0
+        }
+      })
+      let _ = slot.padding(view::Live::By(fn() { (0.0, top_pad.get(), 0.0, 0.0) }), loc=loc)
+    }
+
+    let kind_sig = signals::computed(fn(_) {
+      match block_at() {
+        Some(b) => md_block_kind(ctx, b)
+        Option::None => -1
+      }
+    })
+    slot.pick(fn() { kind_sig.get() }, fn(p, kind) {
+      md_block_view(p, ctx, kind, block_at, loc=loc)
+    }, loc=loc)
+  }, loc=loc)
+}
+
+fn md_words_view(
+  p : view::View,
+  ctx : MdCtx,
+  inlines_by : () -> Array[MdInline],
+  size_by : () -> Double,
+  weight : Int,
+  loc~ : String = "",
+) -> Unit {
+  let runs_sig = signals::computed(fn(_) {
+    let th = (ctx.theme)()
+    let ty = (ctx.typo)()
+    inlines_to_runs(inlines_by(), th, weight, ty.text_face, ty.code_face)
+  })
+  let runs_fn = fn() { runs_sig.get() }
+  let look_fn = fn() -> view::WordsLook {
+    let ty = (ctx.typo)()
+    let sz = size_by()
+    let line = ty.line_px(sz)
+    view::WordsLook::of(sz, weight=if weight > 0 { weight } else { 400 }, line=line, wrap=true)
+  }
+  let _ = p
+  .words_runs(view::Live::By(runs_fn), loc=loc)
+  .sets_together(
+    fn() { (look_fn(), md_runs_look((ctx.theme)(), (ctx.typo)()), (ctx.ink)()) },
+    fn(st) {
+      let _ = p
+      .words_look(view::Live::Is(st.0), loc=loc)
+      .runs_look(view::Live::Is(st.1), loc=loc)
+      .ink(view::Live::Is(st.2), loc=loc)
+    },
+  )
+  bind_words_links(p, runs_fn, ctx.on_link)
+}
+
+fn heading_scale(level : Int, document : Bool) -> Double {
+  if document {
+    match level {
+      1 => 1.5
+      2 => 1.3
+      3 => 1.12
+      4 => 1.0
+      5 => 0.88
+      _ => 0.8
+    }
+  } else {
+    match level {
+      1 => 1.35
+      2 => 1.2
+      3 => 1.08
+      4 => 1.0
+      5 => 0.88
+      _ => 0.8
+    }
+  }
+}
+
+fn md_block_view(
+  p : view::View,
+  ctx : MdCtx,
+  kind : Int,
+  block_by : () -> Option[MdBlock],
+  loc~ : String = "",
+) -> Unit {
+  match kind {
+    0 =>
+    md_words_view(
+      p,
+      ctx,
+      fn() {
+        match block_by() {
+          Some(MdBlock::Paragraph(xs)) => xs
+          _ => []
+        }
+      },
+      fn() { ctx.base_size() },
+      400,
+      loc=loc,
+    )
+    lvl if lvl >= 11 && lvl <= 16 => {
+      let level = lvl - 10
+      let _ = ui::words_shaped(p, fn() { ui::WordsShape::Heading(level) })
+      md_words_view(
+        p,
+        ctx,
+        fn() {
+          match block_by() {
+            Some(MdBlock::Heading(_, xs)) => xs
+            _ => []
+          }
+        },
+        fn() { ctx.base_size() * heading_scale(level, ctx.is_document()) },
+        700,
+        loc=loc,
+      )
+    }
+    2 => {
+      let _ = p.row(view::Live::Is(true), loc=loc)
+      let _ = p.box(fn(bar) {
+        let _ = bar
+        .width(view::Live::Is(Some(md_quote_bar_w)), loc=loc)
+        .radius(view::Live::Is(md_quote_bar_w / 2.0), loc=loc)
+        .ground(view::Live::By(fn() { (ctx.theme)().quote_bar }), loc=loc)
+      }, loc=loc)
+      let _ = p.box(fn(inner) {
+        let _ = inner
+        .grow(view::Live::Is(1.0), loc=loc)
+        .basis(view::Live::Is(Some(0.0)), loc=loc)
+        .min_width(view::Live::Is(Some(0.0)), loc=loc)
+        .padding(view::Live::Is((md_quote_pad_x, 0.0, 0.0, 0.0)), loc=loc)
+        let _ = ui::words_shaped(inner, fn() { ui::WordsShape::Quote(inner.id()) })
+        let quoted_ctx = MdCtx::{ ..ctx, ink: fn() { (ctx.theme)().muted } }
+        md_blocks_view(
+          inner,
+          quoted_ctx,
+          fn() {
+            match block_by() {
+              Some(MdBlock::Quote(bs)) => bs
+              _ => []
+            }
+          },
+          false,
+          loc=loc,
+        )
+      }, loc=loc)
+    }
+    3 =>
+    md_list_view(
+      p,
+      ctx,
+      fn() {
+        match block_by() {
+          Some(MdBlock::List(l)) => Some(l)
+          _ => Option::None
+        }
+      },
+      1,
+      loc=loc,
+    )
+    4 => {
+      let lang_by = fn() {
+        match block_by() {
+          Some(MdBlock::CodeBlock(l, _, _)) => l
+          _ => ""
+        }
+      }
+      let code_by = fn() {
+        match block_by() {
+          Some(MdBlock::CodeBlock(_, c, _)) => c
+          _ => ""
+        }
+      }
+      let incomplete_by = fn() {
+        match block_by() {
+          Some(MdBlock::CodeBlock(_, _, inc)) => inc
+          _ => false
+        }
+      }
+      code_block_view(
+        p,
+        lang_by,
+        code_by,
+        incomplete_by,
+        ctx.theme,
+        ctx.typo,
+        ctx.copy_buttons,
+        ctx.on_copy,
+        loc=loc,
+      )
+    }
+    8 => {
+      let lang_by = fn() {
+        match block_by() {
+          Some(MdBlock::CodeBlock(l, _, _)) => l
+          _ => ""
+        }
+      }
+      p.pick(lang_by, fn(q, lang) {
+        match (ctx.code_renderer)(lang) {
+          Some(render_fn) =>
+          render_fn(q, fn() {
+            match block_by() {
+              Some(MdBlock::CodeBlock(_, c, _)) => c
+              _ => ""
+            }
+          })
+          Option::None => ()
+        }
+      }, loc=loc)
+    }
+    6 => {
+      let _ = p
+      .fills_across(view::Live::Is(true), loc=loc)
+      .height(view::Live::Is(Some(md_rule_h)), loc=loc)
+      .ground(view::Live::By(fn() { (ctx.theme)().line }), loc=loc)
+    }
+    7 =>
+    md_table_view(
+      p,
+      fn() {
+        match block_by() {
+          Some(MdBlock::Table(t)) => Some(t)
+          _ => Option::None
+        }
+      },
+      ctx.theme,
+      ctx.typo,
+      ctx.copy_buttons,
+      ctx.fit_tables,
+      ctx.on_link,
+      ctx.on_copy,
+      loc=loc,
+    )
+    _ => ()
+  }
+}
+
+fn md_list_view(
+  p : view::View,
+  ctx : MdCtx,
+  list_by : () -> Option[MdList],
+  depth : Int,
+  loc~ : String = "",
+) -> Unit {
+  let ordered_sig = signals::computed(fn(_) {
+    match list_by() {
+      Some(l) => l.ordered
+      Option::None => false
+    }
+  })
+  let tight_sig = signals::computed(fn(_) {
+    match list_by() {
+      Some(l) => l.tight
+      Option::None => false
+    }
+  })
+  let has_task_sig = signals::computed(fn(_) {
+    match list_by() {
+      Some(l) => l.has_task
+      Option::None => false
+    }
+  })
+  let marker_w_sig = signals::computed(fn(_) {
+    match list_by() {
+      Some(l) if l.ordered => {
+        let last_num = l.start + l.items.length() - 1
+        let adv = ui::text_advance(last_num.to_string() + ".", size=ctx.base_size()) + md_marker_gap
+        if adv > md_marker_w { adv } else { md_marker_w }
+      }
+      _ => md_marker_w
+    }
+  })
+  let indices = signals::computed(fn(_) {
+    let n = match list_by() {
+      Some(l) => l.items.length()
+      Option::None => 0
+    }
+    collections::arr_makei(n, fn(i) { i })
+  })
+
+  p.each(fn() { indices.get() }, fn(i) { i }, fn(row, i_sig) {
+    let i = i_sig.untracked()
+    let item_by = fn() -> Option[MdItem] {
+      match list_by() {
+        Some(l) => collections::arr_get(l.items, i)
+        Option::None => Option::None
+      }
+    }
+    let _ = row
+    .row(view::Live::Is(true), loc=loc)
+    .lines_up(view::Live::Is(Some(view::Along::Start)), loc=loc)
+
+    let _ = ui::words_shaped(row, fn() {
+      let num = signals::untracked(fn() {
+        if ordered_sig.get() {
+          match list_by() {
+            Some(l) => l.start + i
+            Option::None => i + 1
+          }
+        } else {
+          0
+        }
+      })
+      ui::WordsShape::Item(depth, num, row.id())
+    })
+
+    if i == 0 {
+      let _ = row.padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)), loc=loc)
+    } else {
+      let _ = row.padding(
+        view::Live::By(fn() {
+          match list_by() {
+            Some(l) =>
+            match (collections::arr_get(l.items, i - 1), collections::arr_get(l.items, i)) {
+              (Some(prev_it), Some(next_it)) => {
+                let prev_btm = if prev_it.blocks.length() > 0 {
+                  md_block_margins(
+                    prev_it.blocks[prev_it.blocks.length() - 1],
+                    ctx.base_size(),
+                    ctx.is_document(),
+                    tight_sig.get(),
+                    fn(lg) { ctx.has_custom_code(lg) },
+                  ).1
+                } else {
+                  0.0
+                }
+                let next_top = if next_it.blocks.length() > 0 {
+                  md_block_margins(
+                    next_it.blocks[0],
+                    ctx.base_size(),
+                    ctx.is_document(),
+                    tight_sig.get(),
+                    fn(lg) { ctx.has_custom_code(lg) },
+                  ).0
+                } else {
+                  0.0
+                }
+                let gap = if prev_btm > next_top { prev_btm } else { next_top }
+                // Give tight list items a subtle 3pt breathing room so lines stay legible.
+                let effective = if tight_sig.get() && gap < 3.0 { 3.0 } else { gap }
+                (0.0, effective, 0.0, 0.0)
+              }
+              _ => (0.0, 0.0, 0.0, 0.0)
+            }
+            Option::None => (0.0, 0.0, 0.0, 0.0)
+          }
+        }),
+        loc=loc,
+      )
+    }
+
+    let first_line_h = fn() -> Double {
+      let ty = (ctx.typo)()
+      ty.line_px(ty.base_size())
+    }
+
+    // Bullet or ordered number marker (hidden when the item itself is a GFM task item).
+    let is_task_item = fn() -> Bool {
+      has_task_sig.get() &&
+      match item_by() {
+        Some(it) => it.task is Some(_)
+        Option::None => false
+      }
+    }
+
+    row.pick(
+      fn() { if is_task_item() { 2 } else if ordered_sig.get() { 1 } else { 0 } },
+      fn(m, kind) {
+        if kind == 2 {
+          md_task_checkbox(
+            m,
+            ctx,
+            fn() {
+              match item_by() {
+                Some(it) => it.task.unwrap_or(false)
+                Option::None => false
+              }
+            },
+            first_line_h,
+            loc=loc,
+          )
+        } else if kind == 1 {
+          let _ = m
+          .row(view::Live::Is(true), loc=loc)
+          .min_width(view::Live::By(fn() { Some(marker_w_sig.get()) }), loc=loc)
+          .padding(view::Live::Is((0.0, 0.0, md_marker_gap, 0.0)), loc=loc)
+          .lies_along(view::Live::Is(view::Lies::End), loc=loc)
+          let _ = m.box(fn(n) {
+            let _ = n
+            .words(
+              view::Live::By(fn() {
+                let st = match list_by() {
+                  Some(l) => l.start
+                  Option::None => 1
+                }
+                (st + i).to_string() + "."
+              }),
+              loc=loc,
+            )
+            .words_look(
+              view::Live::By(fn() {
+                let sz = ctx.base_size()
+                view::WordsLook::of(sz, weight=400, line=first_line_h(), wrap=false)
+              }),
+              loc=loc,
+            )
+            .ink(view::Live::By(fn() { (ctx.theme)().muted }), loc=loc)
+          }, loc=loc)
+        } else {
+          md_bullet_marker(m, depth, fn() { ctx.base_size() }, first_line_h, ctx.ink, loc=loc)
+        }
+      },
+      loc=loc,
+    )
+
+    // Item body blocks (nested lists increment depth).
+    let _ = row.box(fn(blocks_col) {
+      let _ = blocks_col
+      .grow(view::Live::Is(1.0), loc=loc)
+      .basis(view::Live::Is(Some(0.0)), loc=loc)
+      .min_width(view::Live::Is(Some(0.0)), loc=loc)
+      let bs = fn() -> Array[MdBlock] {
+        match item_by() {
+          Some(it) => it.blocks
+          Option::None => []
+        }
+      }
+      let b_indices = signals::computed(fn(_) { collections::arr_makei(bs().length(), fn(k) { k }) })
+      blocks_col.each(fn() { b_indices.get() }, fn(k) { k }, fn(slot, k_sig) {
+        let k = k_sig.untracked()
+        let b_at = fn() -> Option[MdBlock] { collections::arr_get(bs(), k) }
+        if k == 0 {
+          let _ = slot.padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)), loc=loc)
+        } else {
+          let _ = slot.padding(
+            view::Live::By(fn() {
+              let all = bs()
+              match (collections::arr_get(all, k - 1), collections::arr_get(all, k)) {
+                (Some(prev), Some(next)) => {
+                  let gap = md_collapsed_gap(
+                    prev,
+                    next,
+                    ctx.base_size(),
+                    ctx.is_document(),
+                    tight_sig.get(),
+                    fn(lg) { ctx.has_custom_code(lg) },
+                  )
+                  let effective = if tight_sig.get() && gap < 3.0 { 3.0 } else { gap }
+                  (0.0, effective, 0.0, 0.0)
+                }
+                _ => (0.0, 0.0, 0.0, 0.0)
+              }
+            }),
+            loc=loc,
+          )
+        }
+        let kind_sig = signals::computed(fn(_) {
+          match b_at() {
+            Some(b) => md_block_kind(ctx, b)
+            Option::None => -1
+          }
+        })
+        slot.pick(fn() { kind_sig.get() }, fn(q, kind) {
+          if kind == 3 {
+            md_list_view(
+              q,
+              ctx,
+              fn() {
+                match b_at() {
+                  Some(MdBlock::List(sub)) => Some(sub)
+                  _ => Option::None
+                }
+              },
+              depth + 1,
+              loc=loc,
+            )
+          } else {
+            md_block_view(q, ctx, kind, b_at, loc=loc)
+          }
+        }, loc=loc)
+      }, loc=loc)
+    }, loc=loc)
+  }, loc=loc)
+}
+
+///| Bullet marker differentiated by nesting depth:
+///| depth 1 = filled disc, depth 2 = hollow circle, depth >= 3 = filled square.
+fn md_bullet_marker(
+  m : view::View,
+  depth : Int,
+  size_by : () -> Double,
+  line_by : () -> Double,
+  ink_by : () -> Int64,
+  loc~ : String = "",
+) -> Unit {
+  let side_fn = fn() { dmath::round_half_up(size_by() / 3.0 * 2.0) / 2.0 }
+  let _ = m
+  .width(view::Live::Is(Some(md_marker_w)), loc=loc)
+  .height(view::Live::By(fn() { Some(line_by()) }), loc=loc)
+  .lies_along(view::Live::Is(view::Lies::Middle), loc=loc)
+  .lines_up(view::Live::Is(Some(view::Along::Start)), loc=loc)
+  let _ = m.box(fn(dot) {
+    let _ = dot.sets_together(fn() { (side_fn(), ink_by()) }, fn(st) {
+      let (side, ink) = st
+      let _ = dot
+      .width(view::Live::Is(Some(side)), loc=loc)
+      .height(view::Live::Is(Some(side)), loc=loc)
+      .offset(view::Live::Is((6.0 - side / 2.0, 0.0)), loc=loc)
+      .radius(view::Live::Is(if depth >= 3 { 0.0 } else { side / 2.0 }), loc=loc)
+      .ground(view::Live::Is(if depth == 2 { 0L } else { ink }), loc=loc)
+      .edge(view::Live::Is(if depth == 2 { (1.0, ink) } else { (0.0, ink) }), loc=loc)
+    })
+  }, loc=loc)
+}
+
+///| Drawn GFM task-list checkbox: outlined rounded square when unchecked,
+///| solid accent rounded square with vector checkmark when checked.
+fn md_task_checkbox(
+  t : view::View,
+  ctx : MdCtx,
+  done_by : () -> Bool,
+  line_by : () -> Double,
+  loc~ : String = "",
+) -> Unit {
+  let tick_pts : Array[(Double, Double)] = [
+    (md_task_side * 0.24, md_task_side * 0.52),
+    (md_task_side * 0.43, md_task_side * 0.72),
+    (md_task_side * 0.78, md_task_side * 0.30),
+  ]
+  let _ = t
+  .row(view::Live::Is(true), loc=loc)
+  .width(view::Live::Is(Some(md_marker_w + 4.0)), loc=loc)
+  .height(view::Live::By(fn() { Some(line_by()) }), loc=loc)
+  .padding(view::Live::Is((2.0, 0.0, 6.0, 0.0)), loc=loc)
+  .lies_along(view::Live::Is(view::Lies::Middle), loc=loc)
+  .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+
+  let _ = t.box(fn(box) {
+    let _ = box
+    .row(view::Live::Is(true), loc=loc)
+    .width(view::Live::Is(Some(md_task_side)), loc=loc)
+    .height(view::Live::Is(Some(md_task_side)), loc=loc)
+    .radius(view::Live::Is(4.0), loc=loc)
+    .lies_along(view::Live::Is(view::Lies::Middle), loc=loc)
+    .lines_up(view::Live::Is(Some(view::Along::Middle)), loc=loc)
+    .ground(
+      view::Live::By(fn() {
+        let th = (ctx.theme)()
+        if done_by() { th.accent } else { th.bg }
+      }),
+      loc=loc,
+    )
+    .edge(
+      view::Live::By(fn() {
+        let th = (ctx.theme)()
+        if done_by() { (0.0, th.accent) } else { (1.25, th.line_strong) }
+      }),
+      loc=loc,
+    )
+    .says(
+      view::Live::By(fn() {
+        Some(view::said(
+          view::Role::Checkbox,
+          label=if done_by() { "Completed task" } else { "Incomplete task" },
+          check=if done_by() { view::Check::On } else { view::Check::Off },
+        ))
+      }),
+      loc=loc,
+    )
+    .presses(view::Live::Is(false))
+    box.show(done_by, at_once=true, fn(c) {
+      let _ = c
+      .width(view::Live::Is(Some(md_task_side)), loc=loc)
+      .height(view::Live::Is(Some(md_task_side)), loc=loc)
+      .lines(
+        view::Live::Is([paint::line(tick_pts, width=1.8, color=0xFFFFFFFFL, upto=1.0)]),
+        loc=loc,
+      )
+    }, loc=loc)
+  }, loc=loc)
+}

@@ -1,0 +1,79 @@
+// Invar JSX PascalCase component wrapper for Markdown rendering.
+
+import "view"
+
+///| JSX component `<MarkdownView in={parent} text_by={...} ... />`.
+///| Accepts either static `text` or reactive `text_by` / `doc_by`, and static or reactive
+///| `theme` / `theme_by` and `typography` / `typography_by` (`*_by` takes precedence).
+pub fn MarkdownView(
+  parent : view::View,
+  text? : String,
+  text_by? : () -> String,
+  doc_by? : () -> MdDoc,
+  theme? : MdTheme,
+  theme_by? : () -> MdTheme,
+  typography? : MdTypography,
+  typography_by? : () -> MdTypography,
+  document~ : Bool = false,
+  copy_buttons~ : Bool = true,
+  fit_tables~ : Bool = false,
+  on_link? : (String) -> Unit,
+  on_copy? : (String) -> Unit,
+  code_renderer? : (String) -> Option[(view::View, () -> String) -> Unit],
+  loc~ : String = "",
+) -> view::View {
+  let resolved_theme = match theme_by {
+    Some(f) => Some(f)
+    Option::None =>
+    match theme {
+      Some(t) => Some(fn() { t })
+      Option::None => Option::None
+    }
+  }
+  let resolved_typo = match typography_by {
+    Some(f) => Some(f)
+    Option::None =>
+    match typography {
+      Some(ty) => Some(fn() { ty })
+      Option::None => Option::None
+    }
+  }
+  match doc_by {
+    Some(d_fn) =>
+    markdown_doc_view(
+      parent,
+      d_fn,
+      theme_by?=resolved_theme,
+      typography_by?=resolved_typo,
+      document=document,
+      copy_buttons=copy_buttons,
+      fit_tables=fit_tables,
+      on_link?=on_link,
+      on_copy?=on_copy,
+      code_renderer?=code_renderer,
+      loc=loc,
+    )
+    Option::None => {
+      let src_fn = match text_by {
+        Some(f) => f
+        Option::None => {
+          let s = text.unwrap_or("")
+          fn() { s }
+        }
+      }
+      markdown_view(
+        parent,
+        src_fn,
+        theme_by?=resolved_theme,
+        typography_by?=resolved_typo,
+        document=document,
+        copy_buttons=copy_buttons,
+        fit_tables=fit_tables,
+        on_link?=on_link,
+        on_copy?=on_copy,
+        code_renderer?=code_renderer,
+        loc=loc,
+      )
+    }
+  }
+}

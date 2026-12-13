@@ -1,0 +1,89 @@
+// CSS-style block margin collapsing for Markdown layout.
+
+let paragraph_after : Double = 8.0
+
+///| Return `(top, bottom)` margins in logical points for block `b`.
+///| Adjacent blocks collapse their margins via `max(prev.bottom, next.top)`.
+pub fn md_block_margins(
+  b : MdBlock,
+  base_size : Double,
+  document : Bool,
+  tight : Bool,
+  has_custom_code : (String) -> Bool,
+) -> (Double, Double) {
+  let s = base_size
+  match b {
+    MdBlock::Paragraph(_) => if tight { (0.0, 0.0) } else { (0.0, paragraph_after) }
+    MdBlock::Heading(level, _) =>
+    if document && level <= 3 {
+      let em = if level == 1 { 1.5 } else if level == 2 { 1.3 } else { 1.12 }
+      (s * em, s * em / 2.0)
+    } else if level == 5 {
+      let m = 1.67 * 0.83 * s
+      (m, m)
+    } else if level == 6 {
+      let m = 2.33 * 0.67 * s
+      (m, m)
+    } else {
+      (14.0, 6.0)
+    }
+    MdBlock::Quote(inner) => {
+      let top = if inner.length() > 0 {
+        let t = md_block_margins(inner[0], s, document, false, has_custom_code).0
+        if t > 0.0 { t } else { 0.0 }
+      } else {
+        0.0
+      }
+      let bottom = if inner.length() > 0 {
+        let btm = md_block_margins(inner[inner.length() - 1], s, document, false, has_custom_code).1
+        if btm > 8.0 { btm } else { 8.0 }
+      } else {
+        8.0
+      }
+      (top, bottom)
+    }
+    MdBlock::List(l) => {
+      let top = if l.items.length() > 0 && l.items[0].blocks.length() > 0 {
+        let t = md_block_margins(l.items[0].blocks[0], s, document, l.tight, has_custom_code).0
+        if t > 0.0 { t } else { 0.0 }
+      } else {
+        0.0
+      }
+      let bottom = if l.items.length() > 0 {
+        let last_item = l.items[l.items.length() - 1]
+        if last_item.blocks.length() > 0 {
+          let btm = md_block_margins(
+            last_item.blocks[last_item.blocks.length() - 1],
+            s,
+            document,
+            l.tight,
+            has_custom_code,
+          ).1
+          if btm > 8.0 { btm } else { 8.0 }
+        } else {
+          8.0
+        }
+      } else {
+        8.0
+      }
+      (top, bottom)
+    }
+    MdBlock::CodeBlock(lang, _, _) => if has_custom_code(lang) { (0.0, 4.0) } else { (0.0, 8.0) }
+    MdBlock::Table(_) => (0.0, 8.0)
+    MdBlock::Rule => (s / 2.0, s / 2.0)
+  }
+}
+
+///| Collapsed vertical gap between two adjacent blocks: `max(prev.bottom, next.top)`.
+pub fn md_collapsed_gap(
+  prev : MdBlock,
+  next : MdBlock,
+  base_size : Double,
+  document : Bool,
+  tight : Bool,
+  has_custom_code : (String) -> Bool,
+) -> Double {
+  let a = md_block_margins(prev, base_size, document, tight, has_custom_code).1
+  let b = md_block_margins(next, base_size, document, tight, has_custom_code).0
+  if a > b { a } else { b }
+}
