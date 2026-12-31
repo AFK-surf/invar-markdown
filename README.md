@@ -31,6 +31,13 @@ fn render(root : view::View) -> Unit {
 }
 ```
 
+A native app must allow the native code this library links through Invar in its own root `pion.toml` (a dependency's list does not count):
+
+```toml
+[native]
+allow_deps = ["halt", "hostapi"]
+```
+
 ## Development & Checks
 
 ```sh
